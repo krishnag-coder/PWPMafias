@@ -1,0 +1,252 @@
+import sqlite3
+import json
+from flask import Flask, flash, redirect, render_template, request
+#Sets up Flask app
+app = Flask(__name__, template_folder=".", static_folder=".", static_url_path="")
+#Creates the secret key
+app.config["SECRET_KEY"] = "djfhaslkdfjhdsajflasdjfl"
+#Defines login as starting page
+@app.route("/")
+@app.route("/login.html")
+#Function that loads the login page
+def show_login():
+    return render_template("login.html")
+@app.route("/signup.html")
+#Function that loads the signup page
+def show_signup():
+    return render_template("signup.html")
+@app.route("/main_page.html")
+#Function that loads the main page
+def show_main_page():
+    return render_template("main_page.html")
+@app.route("/login", methods=["POST"])
+#Function that submits a login when the submit button is clicked in the login page
+def submit():
+    username = request.form.get("username")
+    password = request.form.get("password")
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    #Gets user whose username and password match what the user inputted
+    cursor.execute(
+        "SELECT * FROM users WHERE Username = ? AND Password = ?",
+        (username, password),
+    )
+    result = cursor.fetchone()
+    conn.close()
+    #Checks if user exists or not
+    if result:
+        return redirect("/main_page.html")
+    else:
+        return redirect("/login.html")
+@app.route("/create-account", methods=["POST"])
+def create_account():
+    username = request.form.get("username")
+    password = request.form.get("password")
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE Username = ?", (username,))
+    result = cursor.fetchone()
+    #Sees if someone with that username already exists
+    if result:
+        conn.close()
+        return redirect("/signup.html")
+    #Inserts user into database
+    cursor.execute(
+        "INSERT INTO users (Username, Password) VALUES (?, ?)",
+        (username, password),
+    )
+    conn.commit()
+    conn.close()
+    return redirect("/login.html")
+@app.route("/up", methods=["POST"])
+#Function that tests if the up button works
+def up():
+    return json.dumps({"method": "up", "status_code": 200, "connection": "healthy"})
+@app.route("/down", methods=["POST"])
+#Function that tests if the down button works
+def down():
+    return json.dumps({"method": "down", "status_code": 200, "connection": "healthy"})
+@app.route("/right", methods=["POST"])
+#Function that tests if the right button works
+def right():
+    return json.dumps({"method": "right", "status_code": 200, "connection": "healthy"})
+@app.route("/left", methods=["POST"])
+#Function that tests if the left button works
+def left():
+    return json.dumps({"method": "left", "status_code": 200, "connection": "healthy"})
+@app.route("/play", methods=["POST"])
+#Function that tests if the play button works
+def play():
+    return json.dumps({"method": "play", "status_code": 200, "connection": "healthy"})
+@app.route("/pause", methods=["POST"])
+#Function that tests if the pause button works
+def pause():
+    return json.dumps({"method": "pause", "status_code": 200, "connection": "healthy"})
+if __name__ == "__main__":
+    app.run(debug=True)
+init_db.py:
+import sqlite3
+conn = sqlite3.connect("users.db")
+cursor = conn.cursor()
+#Creates SQL table
+cursor.execute("CREATE TABLE IF NOT EXISTS users (UserId INTEGER PRIMARY KEY, Username VARCHAR(255),Password VARCHAR(255))")
+conn.commit()
+conn.close()
+login.html:
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title> Login </title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+        <h1 id="loginTitle"> Login </h1>
+        <hr>
+        <form action="/login" method="post" id="loginForm">
+                <label for="username"> Username: </label><br>
+                <input type="text" id="username" name="username"><br>
+                <label for="password"> Password: </label><br>
+                <input type="password" id="password" name="password">
+                <input type="submit" id="submit" name="submit" value="submit">
+        </form>
+        <a href="signup.html" id="signupLink" target="_blank"> Don't have an account, create one here </a>
+  </body>
+</html>
+
+
+main_page.css:
+* {
+    box-sizing: border-box;
+}
+
+
+html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    font-family: Arial;
+}
+
+
+body {
+    display: grid;
+    grid-template-columns: 50% 50%;
+    grid-template-rows: 50% 50%;
+}
+
+
+.quadrant {
+    background-color: white;
+    border: 3px solid black;
+}
+
+
+.video-placeholder {
+    margin: 5px;
+    height: 95%;
+    background-color: blue;
+    color: white;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    font-size: 30px;
+}
+
+
+.top-right {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+
+
+.controls {
+    display: grid;
+    grid-template-columns: 70px 50px 50px 70px;
+    grid-template-rows: 50px 50px 50px;
+    gap: 2px;
+}
+
+
+.controls form {
+    width: 100%;
+    height: 100%;
+}
+
+
+button {
+    font-size: 24px;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+}
+
+
+.up {
+    grid-column: 2 / span 2;
+    grid-row: 1;
+}
+
+
+.left {
+    grid-column: 1;
+    grid-row: 2;
+}
+
+
+.play {
+    grid-column: 2;
+    grid-row: 2;
+}
+
+
+.play button {
+    background-color: green;
+    color: white;
+}
+
+
+.stop {
+    grid-column: 3;
+    grid-row: 2;
+}
+
+
+.stop button {
+    background-color: red;
+    color: white;
+}
+
+
+.right {
+    grid-column: 4;
+    grid-row: 2;
+}
+
+
+.down {
+    grid-column: 2 / span 2;
+    grid-row: 3;
+}
+
+
+.bottom-right {
+    display: flex;
+    flex-direction: column;
+}
+
+
+.user-log-title {
+    height: 50px;
+    text-align: center;
+    font-size: 30px;
+}
+
+
+.user-log {
+    margin: 15px;
+    background-color: grey;
+    border: 3px solid black;
+    flex: 1;
+}
