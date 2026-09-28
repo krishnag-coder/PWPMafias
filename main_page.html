@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GUI</title>
+    <link rel="stylesheet" href="main_page.css">
+</head>
+<body>
+
+
+    <div class="quadrant top-left">
+        <div class="video-placeholder">Video stream placeholder</div>
+    </div>
+
+
+    <div class="quadrant top-right">
+        <div class="controls">
+	    <form action="/up" method="post"> 
+           		 <button class="up">▲</button>
+	    </form>
+
+           <form action="/left" method="post"> 
+           	 <button class="left">◄</button>
+	   </form> 
+	  <form action="/play" method="post"> 
+           	 <button class="play">▶</button>
+	  </form> 
+	  <form action="/pause" method="post"> 
+            <button class="stop">■</button>
+	  </form> 
+	  <form action="/right" method="post"> 
+            <button class="right">►</button>
+	  </form>
+	  <form action="/down" method="post"> 
+            <button class="down">▼</button>
+	  </form>
+        </div>
+    </div>
+
+
+    <div class="quadrant bottom-left">
+        <div class="video-placeholder">Video stream placeholder</div>
+    </div>
+
+
+    <div class="quadrant bottom-right">
+        <div class="user-log-title">User Log</div>
+        <textarea class="user-log"></textarea>
+    </div>
+
+
+</body>
+</html>
+
