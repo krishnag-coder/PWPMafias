@@ -1,5 +1,4 @@
 import sqlite3
-<<<<<<< HEAD
 import json
 import os 
 from flask import Flask, flash, redirect, render_template, request
@@ -7,13 +6,11 @@ from dotenv import load_dotenv
 load_dotenv() 
 app = Flask(__name__, template_folder=".",static_folder=".",static_url_path="")
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
-=======
 import json 
 from flask import Flask, flash, redirect, render_template, request
 
 app = Flask(__name__, template_folder=".",static_folder=".",static_url_path="")
 app.config["SECRET_KEY"] = "djfhaslkdfjhdsajflasdjfl"
->>>>>>> 4f0ae33c870c1b828538295186a0774a5f6160dd
 
 
 
