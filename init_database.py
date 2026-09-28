@@ -1,4 +1,4 @@
-oimport sqlite3
+import sqlite3
 import os 
 from dotenv import load_dotenv 
 load_dotenv() 
@@ -13,6 +13,5 @@ cursor = conn.cursor()
 cursor.execute("CREATE TABLE IF NOT EXISTS users (UserId INTEGER PRIMARY KEY, Username VARCHAR(255),Password VARCHAR(255))")
 conn.commit()
 conn.close()
-<<<<<<< HEAD
 print("Database created")
 
