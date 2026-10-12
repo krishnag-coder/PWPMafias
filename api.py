@@ -9,7 +9,7 @@ app = Flask(__name__, template_folder=".",static_folder=".",static_url_path="")
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
 PI_IP = "192.168.240.129"
 PI_URL = f"http://{PI_IP}:5001/action"
-
+SPEED = 45 
 
 
 
@@ -81,44 +81,37 @@ def create_account():
 @app.route("/up", methods=["POST"])
 def up():
     print("Action triggered: up")
-    movement_data = {"speed": 90, "duration": 2.0}
+    movement_data = {"speed": SPEED, "duration": 2.0}
     pi_status = forward_to_pi("up", data_payload=movement_data)
-    return jsonify({"method": "up", "status_code": 200, "connection": "healthy", "pi_response": pi_status})
-
+    return None
 @app.route("/down", methods=["POST"])
 def down():
     print("Action triggered: down")
-    movement_data = {"speed": 90, "duration": 2.0}
+    movement_data = {"speed": SPEED, "duration": 2.0}
     pi_status = forward_to_pi("down", data_payload=movement_data)
-    return jsonify({"method": "down", "status_code": 200, "connection": "healthy", "pi_response": pi_status})
-
+    return None 
 @app.route("/right", methods=["POST"])
 def right():
     print("Action triggered: right")
-    movement_data = {"speed": 80, "duration": 1.5}
+    movement_data = {"speed": SPEED, "duration": 1.5}
     pi_status = forward_to_pi("right", data_payload=movement_data)
-    return jsonify({"method": "right", "status_code": 200, "connection": "healthy", "pi_response": pi_status})
-
+    return None
 @app.route("/left", methods=["POST"])
 def left():
     print("Action triggered: left")
-    movement_data = {"speed": 80, "duration": 1.5}
+    movement_data = {"speed":SPEED, "duration": 1.5}
     pi_status = forward_to_pi("left", data_payload=movement_data)
-    return jsonify({"method": "left", "status_code": 200, "connection": "healthy", "pi_response": pi_status})
-
+    return None
 @app.route("/pause", methods=["POST"])
 def stop():
     print("Action triggered: pause")
     pi_status = forward_to_pi("pause", data_payload={})
-    return jsonify({"method": "pause", "status_code": 200, "connection": "healthy", "pi_response": pi_status})
-
+    return None
 @app.route("/play", methods=["POST"])
 def play():
     print("Action triggered: play (power toggle)")
     pi_status = forward_to_pi("play", data_payload={})
     return jsonify({"method": "play", "status_code": 200, "connection": "healthy", "pi_response": pi_status})
-
-
 if __name__ == "__main__":
     app.run(debug=True,port=5000)
 

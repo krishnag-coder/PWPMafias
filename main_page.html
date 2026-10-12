@@ -17,11 +17,11 @@
     <div class="quadrant top-right">
         <div class="controls">
 	    <form action="/up" method="post"> 
-           		 <button class="up">▲</button>
+           		 <button id="up" class="up">▲</button>
 	    </form>
 
            <form action="/left" method="post"> 
-           	 <button class="left">◄</button>
+           	 <button id="left" class="left">◄</button>
 	   </form> 
 	  <form action="/play" method="post"> 
            	 <button class="play">▶</button>
@@ -30,10 +30,10 @@
             <button class="stop">■</button>
 	  </form> 
 	  <form action="/right" method="post"> 
-            <button class="right">►</button>
+            <button id="right" class="right">►</button>
 	  </form>
 	  <form action="/down" method="post"> 
-            <button class="down">▼</button>
+            <button id="down" class="down">▼</button>
 	  </form>
         </div>
     </div>
@@ -49,7 +49,29 @@
         <textarea class="user-log"></textarea>
     </div>
 
+<script> 
+	left = document.getElementById("left") 
+	right = document.getElementById("right")
+	up = document.getElementById("up") 
+	down = document.getElementById("down") 
+	document.onkeydown = function(e) {
+		switch (e.keyCode) {
+	 		case 37: 
+				left.click() 
+				break
+			case 38:
+				up.click() 
+				break
+			case 39: 
+				right.click()
+				break 
+			case 40: 
+				down.click() 
+				break 
+		}
 
+	} 
+</script>
 </body>
 </html>
 
