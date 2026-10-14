@@ -1,21 +1,31 @@
 <!DOCTYPE html>
+<!-- Specifies that this document uses HTML5 -->
 <html lang="en">
   <head>
     <meta charset="UTF-8">
     <title>Signup</title>
+    <!-- Links the CSS stylesheet -->
     <link rel="stylesheet" href="style.css">
   </head>
 
   <body>
-        <h1 id="loginTitle"> Signup </h1>
-        <hr>
-        <form action="/create-account" method="post" id="loginForm">
-                <label for="username"> Username: </label><br>
-                <input type="text" id="username" name="username"><br>
-                <label for="password"> Password: </label><br>
-                <input type="password" id="password" name="password">
-                <input type="submit" id="submit" name="submit" value="submit">
-        </form>
-	<a href="login.html" target="_blank" id="signupLink"> If you already have an account click here </a> 
+    <h1 id="loginTitle"> Signup </h1>
+    <hr>
+
+    <!-- Sends new account information to the Flask /create-account route -->
+    <form action="/create-account" method="post" id="loginForm">
+        <label for="username"> Username: </label><br>
+        <input type="text" id="username" name="username"><br>
+
+        <label for="password"> Password: </label><br>
+        <input type="password" id="password" name="password">
+
+        <input type="submit" id="submit" name="submit" value="submit">
+    </form>
+
+    <!-- Opens the login page in a new tab -->
+    <a href="login.html" target="_blank" id="signupLink">
+      If you already have an account click here
+    </a>
   </body>
 </html>
