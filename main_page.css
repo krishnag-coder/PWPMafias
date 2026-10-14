@@ -1,8 +1,9 @@
+/* Makes element dimensions include padding and borders */
 * {
     box-sizing: border-box;
 }
 
-
+/* Sets the page to fill the entire browser window */
 html, body {
     margin: 0;
     width: 100%;
@@ -10,110 +11,108 @@ html, body {
     font-family: Arial;
 }
 
-
+/* Divides the page into a 2x2 grid */
 body {
     display: grid;
     grid-template-columns: 50% 50%;
     grid-template-rows: 50% 50%;
 }
 
-
+/* Styles each of the four sections */
 .quadrant {
     background-color: white;
     border: 3px solid black;
 }
 
-
+/* Styles the video placeholder */
 .video-placeholder {
     margin: 5px;
     height: 95%;
     background-color: blue;
     color: white;
 
-
+    /* Centers the text horizontally and vertically */
     display: flex;
     justify-content: center;
     align-items: center;
 
-
     font-size: 30px;
 }
 
-
+/* Centers the controls in the top-right section */
 .top-right {
     display: flex;
     justify-content: center;
     align-items: center;
 }
 
-
+/* Arranges the control buttons in a grid */
 .controls {
     display: grid;
     grid-template-columns: 70px 50px 50px 50px 70px;
     grid-template-rows: 50px 50px 50px;
 }
 
-
+/* Sets the font size for all buttons */
 button {
     font-size: 24px;
 }
 
-
+/* Positions the forward button */
 .up {
     grid-column: 2;
     grid-row: 1;
 }
 
-
+/* Positions the left button */
 .left {
     grid-column: 1;
     grid-row: 2;
 }
 
-
+/* Positions the play button and makes it green */
 .play {
     grid-column: 2;
     grid-row: 2;
     background-color: green;
 }
 
-
+/* Positions the stop button and makes it red */
 .stop {
     grid-column: 3;
     grid-row: 2;
     background-color: red;
 }
 
-
+/* Positions the right button */
 .right {
     grid-column: 4;
     grid-row: 2;
 }
 
-
+/* Positions the backward button */
 .down {
     grid-column: 2;
     grid-row: 3;
 }
 
-
+/* Arranges the user log section vertically */
 .bottom-right {
     display: flex;
     flex-direction: column;
 }
 
-
+/* Styles the user log heading */
 .user-log-title {
     height: 50px;
     text-align: center;
     font-size: 30px;
 }
 
-
+/* Styles the user log text area to fill the remaining space */
 .user-log {
     margin: 15px;
     background-color: grey;
     border: 3px solid black;
     flex: 1;
 }
-
