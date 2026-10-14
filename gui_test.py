@@ -1,102 +1,174 @@
 from flask import Flask, jsonify, request
 import time
-from PCA9685 import PCA9685  # Imported directly from your folder!
+from PCA9685 import PCA9685
 
 app = Flask(__name__)
 
-# Waveshare pin assignment configurations from your test.py
-PWMA = 0
-AIN1 = 2
-AIN2 = 1
-PWMB = 5
-BIN1 = 3
-BIN2 = 4
 
-# Initialize PCA9685 at I2C address 0x40
-pwm = PCA9685(0x40, debug=False)
-pwm.setPWMFreq(50)
+class Robot:
+    def __init__(self):
+        # Waveshare motor driver pin assignments
+        self.PWMA = 0
+        self.AIN1 = 2
+        self.AIN2 = 1
+        self.PWMB = 5
+        self.BIN1 = 3
+        self.BIN2 = 4
 
-# Global tracking variable
-robot_powered_on = False
+        # Initialize the PWM controller at I2C address 0x40
+        self.pwm = PCA9685(0x40, debug=False)
+        self.pwm.setPWMFreq(50)
 
-def stop_motors():
-    """Cuts all power to the driver pins instantly"""
-    pwm.setDutycycle(PWMA, 0)
-    pwm.setLevel(AIN1, 0)
-   pwm.setLevel(AIN2, 0)
-    pwm.setDutycycle(PWMB, 0)
-    pwm.setLevel(BIN1, 0)
-    pwm.setLevel(BIN2, 0)
+        # Tracks whether the robot's power system is enabled
+        self.powered_on = False
+
+    def stop_motors(self):
+        # Set motor speeds to zero and disable the motor driver pins
+        self.pwm.setDutycycle(self.PWMA, 0)
+        self.pwm.setLevel(self.AIN1, 0)
+        self.pwm.setLevel(self.AIN2, 0)
+
+        self.pwm.setDutycycle(self.PWMB, 0)
+        self.pwm.setLevel(self.BIN1, 0)
+        self.pwm.setLevel(self.BIN2, 0)
+
+    def toggle_power(self):
+        # Switch the robot's power state
+        self.powered_on = not self.powered_on
+
+        # Stop the motors when the robot is switched off
+        if not self.powered_on:
+            self.stop_motors()
+
+        print(f"-> Robot Power System: {'ON' if self.powered_on else 'OFF'}")
+
+        return self.powered_on
+
+    def move_forward(self, speed=45):
+        # Drive both motors forward, compensating for the left motor
+        print(f"Moving Forward at speed {speed}")
+        self.pwm.setDutycycle(self.PWMA, speed + 5)
+        self.pwm.setLevel(self.AIN1, 0)
+        self.pwm.setLevel(self.AIN2, 1)
+        self.pwm.setDutycycle(self.PWMB, speed)
+        self.pwm.setLevel(self.BIN1, 0)
+        self.pwm.setLevel(self.BIN2, 1)
+
+    def move_backward(self, speed=45):
+        # Drive both motors backward, compensating for the right motor
+        print(f"Moving Backward at speed {speed}")
+        
+        self.pwm.setDutycycle(self.PWMA, speed)
+        self.pwm.setLevel(self.AIN1, 1)
+        self.pwm.setLevel(self.AIN2, 0)
+
+        self.pwm.setDutycycle(self.PWMB, speed + 7)
+        self.pwm.setLevel(self.BIN1, 1)
+        self.pwm.setLevel(self.BIN2, 0)
+
+    def turn(self, direction, speed=45):
+        # Turn by driving the two motors in opposite directions
+        if direction == "right":
+            print(f"Turning Right at speed {speed}")
+
+            # Left motor forward, right motor backward
+            self.pwm.setDutycycle(self.PWMA, speed)
+            self.pwm.setLevel(self.AIN1, 0)
+            self.pwm.setLevel(self.AIN2, 1)
+
+            self.pwm.setDutycycle(self.PWMB, speed)
+            self.pwm.setLevel(self.BIN1, 1)
+            self.pwm.setLevel(self.BIN2, 0)
+
+        elif direction == "left":
+            print(f"Turning Left at speed {speed}")
+
+            # Left motor backward, right motor forward
+            self.pwm.setDutycycle(self.PWMA, speed)
+            self.pwm.setLevel(self.AIN1, 1)
+            self.pwm.setLevel(self.AIN2, 0)
+
+            self.pwm.setDutycycle(self.PWMB, speed)
+            self.pwm.setLevel(self.BIN1, 0)
+            self.pwm.setLevel(self.BIN2, 1)
+
+        else:
+            # Reject directions other than left or right
+            raise ValueError("Direction must be 'left' or 'right'")
+
+    def execute(self, command, payload=None):
+        # Handle commands received from the Flask API
+        payload = payload or {}
+
+        # Handle the power toggle separately
+        if command == "play":
+            return {
+                "status": "executed",
+                "robot_powered_on": self.toggle_power()
+            }
+
+        # Ignore movement commands when the robot is switched off
+        if not self.powered_on and command in ["up", "down", "left", "right"]:
+            return {
+                "status": "ignored",
+                "reason": "Robot system is off. Use 'play' to turn on."
+            }, 400
+
+        # Read the requested speed, defaulting to 50
+        speed = payload.get("speed", 50)
+
+        # Dispatch the command to the appropriate method
+        if command == "up":
+            self.move_forward(speed)
+
+        elif command == "down":
+            self.move_backward(speed)
+
+        elif command == "left":
+            self.turn("left", speed)
+
+        elif command == "right":
+            self.turn("right", speed)
+
+        elif command == "pause":
+            print("Executing Emergency Stop")
+            self.stop_motors()
+
+        else:
+            # Return an error for commands the API does not recognize
+            return {
+                "status": "error",
+                "reason": "Unknown command"
+            }, 400
+
+        # Report the result of the command
+        return {
+            "status": "executed",
+            "command": command,
+            "robot_powered_on": self.powered_on
+        }
+
+
+# Create one Robot instance for the Flask application
+robot = Robot()
+
 
 @app.route("/action/<command>", methods=["POST"])
 def handle_action(command):
-    global robot_powered_on
+    # Read the JSON request body, using an empty dictionary if absent
     payload = request.get_json() or {}
-    
-    # 1. Master System Toggle
-    if command == "play":
-        robot_powered_on = not robot_powered_on
-        if not robot_powered_on:
-            stop_motors()
-        print(f"-> Robot Power System: {'ON' if robot_powered_on else 'OFF'}")
-        return jsonify({"status": "executed", "robot_powered_on": robot_powered_on})
 
-    # 2. Block instructions if system is off
-    if not robot_powered_on and command in ["up", "down", "left", "right"]:
-        return jsonify({"status": "ignored", "reason": "Robot system is off. Use 'play' to turn on."}), 400
+    # Execute the requested command and retrieve its response
+    result = robot.execute(command, payload)
 
-    # Extract speed safely (defaulting to 50 if missing)
-    speed = payload.get("speed", 50)
+    # Some commands return both a response and an HTTP status code
+    if isinstance(result, tuple):
+        response, status_code = result
+        return jsonify(response), status_code
 
-    # 3. Direct Motor Drive Controls
- if command == "up":
-        print(f"Moving Forward at speed {speed}")
-        # Left Motor Forward
-        pwm.setDutycycle(PWMA, speed+5)
-        pwm.setLevel(AIN1, 0)
-        pwm.setLevel(AIN2, 1)
-        # Right Motor Forward
-        pwm.setDutycycle(PWMB, speed)
-        pwm.setLevel(BIN1, 0)
-        pwm.setLevel(BIN2, 1)
+    return jsonify(result)
 
-    elif command == "down":
-        print(f"Moving Backward at speed {speed}")
-        # Left Motor Backward
-        pwm.setDutycycle(PWMA, speed)
-        pwm.setLevel(AIN1, 1)
-        pwm.setLevel(AIN2, 0)
-        # Right Motor Backward
-        pwm.setDutycycle(PWMB, speed+7)
-        pwm.setLevel(BIN1, 1)
-        pwm.setLevel(BIN2, 0)
 
-    elif command == "right":
-        print(f"Turning Right at speed {speed}")
-        # Left Motor Forward, Right Motor Backward
-        pwm.setDutycycle(PWMA, speed)
-        pwm.setLevel(AIN1, 0)
-        pwm.setLevel(AIN2, 1)
-        pwm.setDutycycle(PWMB, speed)
-        pwm.setLevel(BIN1, 1)
-        pwm.setLevel(BIN2, 0)
-
-    elif command == "left":
-        print(f"Turning Left at speed {speed}")
-        # Left Motor Backward, Right Motor Forward
-        pwm.setDutycycle(PWMA, speed)
-        pwm.setLevel(AIN1, 1)
-        pwm.setLevel(AIN2, 0)
-        pwm.setDutycycle(PWMB, speed)
-        pwm.setLevel(BIN1, 0)
-        pwm.setLevel(BIN2, 1)
-
-    elif command == "pause":
-        print("Executing Emergency Stop")
-        stop_motors()
-
-    return jsonify({"status": "executed", "command": command, "robot_powered_on": robot_powered_on})
 if __name__ == "__main__":
-    # Launch server so it's accessible across your network mesh
+    # Make the Flask server accessible to other devices on the network
     app.run(host="0.0.0.0", port=5001)
-
