@@ -1,9 +1,43 @@
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, Response
 import time
+import cv2
+import threading
 from PCA9685 import PCA9685
 
 app = Flask(__name__)
+class VideoCamera:
+    def __init__(self):
+        self.video = cv2.VideoCapture(0)
+        self.grabbed, self.frame = self.video.read()
+        self.running = True
+        self.thread = threading.Thread(target=self.update, args=())
+        self.thread.daemon = True
+        self.thread.start()
+    def __del__(self):
+        self.running = False
+        if self.video.isOpened():
+            self.video.release()
+    def update(self):
+        while self.running:
+            if self.video.isOpened():
+                self.grabbed, self.frame = self.video.read()
+    def get_frame(self):
+        if not self.grabbed:
+            return None
+        ret, jpeg = cv2.imencode('.jpg', self.frame)
+        return jpeg.tobytes()
+pi_camera = VideoCamera()
+def gen_frames(camera):
+    while True:
+        frame = camera.get_frame()
+        if frame is not None:
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
+@app.route('/video_feed')
+def video_feed():
+    return Response(gen_frames(pi_camera),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
 class Robot:
     def __init__(self):
