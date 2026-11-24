@@ -65,21 +65,16 @@ def detect_lanes(img):
 
 def main():
     cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        raise RuntimeError("Could not open camera 0")
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+        cv2.imshow("Lane detection", detect_lanes(frame))
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
 
-    try:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            cv2.imshow("Lane detection", detect_lanes(frame))
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-    finally:
-        cap.release()
-        cv2.destroyAllWindows()
+    cap.release()
+    cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
