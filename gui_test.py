@@ -3,6 +3,7 @@ import time
 import cv2
 import threading
 from PCA9685 import PCA9685
+from line_detection import detect_lanes
 
 app = Flask(__name__)
 class VideoCamera:
@@ -20,7 +21,10 @@ class VideoCamera:
     def update(self):
         while self.running:
             if self.video.isOpened():
-                self.grabbed, self.frame = self.video.read()
+                grabbed, frame = self.video.read()
+                self.grabbed = grabbed
+                if grabbed:
+                    self.frame = detect_lanes(frame)
     def get_frame(self):
         if not self.grabbed:
             return None
