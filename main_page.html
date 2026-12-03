@@ -1,90 +1,72 @@
 <!DOCTYPE html>
-<!-- Specifies that this document uses HTML5 -->
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <!-- Makes the page display characters correctly -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>GUI</title>
-    <!-- Links the CSS file that styles the main page -->
     <link rel="stylesheet" href="main_page.css">
 </head>
 <body>
 
-    <!-- Top-left section for the video stream from the Raspberry Pi -->
+    <!-- Top-left: Video stream WITH lane detection and middle line -->
     <div class="quadrant top-left">
-        <img src="http://192.168.240.133:5001/video_feed" alt="Top Left Camera Feed" style="width: 100%; height: 100%; object-fit: cover;">
+        <img src="http://192.168.240.133:5001/video_feed_lanes" alt="Lane Detection Feed" style="width: 100%; height: 100%; object-fit: cover;">
     </div>
 
-    <!-- Top-right section containing the movement controls -->
+    <!-- Top-right: Movement controls -->
     <div class="quadrant top-right">
         <div class="controls">
-
-            <!-- Sends a POST request to move up -->
             <form action="/up" method="post">
                 <button id="up" class="up">▲</button>
             </form>
-
-            <!-- Sends a POST request to move left -->
             <form action="/left" method="post">
                 <button id="left" class="left">◄</button>
             </form>
-
-            <!-- Sends a POST request to toggle play/power -->
             <form action="/play" method="post">
                 <button class="play">▶</button>
             </form>
-
-            <!-- Sends a POST request to pause movement -->
             <form action="/pause" method="post">
                 <button class="stop">■</button>
             </form>
-
-            <!-- Sends a POST request to move right -->
             <form action="/right" method="post">
                 <button id="right" class="right">►</button>
             </form>
-
-            <!-- Sends a POST request to move down -->
             <form action="/down" method="post">
                 <button id="down" class="down">▼</button>
             </form>
         </div>
     </div>
 
-    <!-- Bottom-left section for another video stream from the Raspberry Pi -->
+    <!-- Bottom-left: RAW video stream -->
     <div class="quadrant bottom-left">
-        <img src="http://192.168.240.133:5001/video_feed" alt="Bottom Left Camera Feed" style="width: 100%; height: 100%; object-fit: cover;">
+        <img src="http://192.168.240.133:5001/video_feed_raw" alt="Raw Camera Feed" style="width: 100%; height: 100%; object-fit: cover;">
     </div>
 
-    <!-- Bottom-right section displaying the user log -->
+    <!-- Bottom-right: User log -->
     <div class="quadrant bottom-right">
         <div class="user-log-title">User Log</div>
         <textarea class="user-log"></textarea>
     </div>
 
     <script>
-        // Gets the movement buttons so they can be triggered by keyboard input
         left = document.getElementById("left");
         right = document.getElementById("right");
         up = document.getElementById("up");
         down = document.getElementById("down");
 
-        // Detects when a key is pressed
         document.onkeydown = function(e) {
-            // Checks which key was pressed and clicks the corresponding button
             switch (e.keyCode) {
                 case 37:
-                    left.click();  // Left arrow
+                    left.click();
                     break;
                 case 38:
-                    up.click();    // Up arrow
+                    up.click();
                     break;
                 case 39:
-                    right.click(); // Right arrow
+                    right.click();
                     break;
                 case 40:
-                    down.click();  // Down arrow
+                    down.click();
                     break;
             }
         }

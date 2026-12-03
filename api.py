@@ -1,6 +1,6 @@
 # Imports SQLite for database operations
 import sqlite3
-
+from dotenv import load_dotenv
 # Allows this Flask app to send HTTP requests to the Raspberry Pi
 import requests
 
