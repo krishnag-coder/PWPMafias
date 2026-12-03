@@ -7,78 +7,108 @@ from PCA9685 import PCA9685
 app = Flask(__name__)
 
 
-# --- LANE DETECTION FUNCTIONS ---
-def average_line(lines, height):
-    slopes = []
-    intercepts = []
-    for x1, y1, x2, y2 in lines:
-        if x1 != x2:
-            slope = (y2 - y1) / (x2 - x1)
-            if abs(slope) >= 0.4:
-                slopes.append(slope)
-                intercepts.append(y1 - slope * x1)
-
-    if not slopes:
-        return None
-
-    slope = np.mean(slopes)
-    intercept = np.mean(intercepts)
-    top_y = int(height * 0.6)
-    bottom_y = height - 1
-    top_x = int((top_y - intercept) / slope)
-    bottom_x = int((bottom_y - intercept) / slope)
-    return (bottom_x, bottom_y), (top_x, top_y)
-
-
+# --- LANE DETECTION FUNCTION (SUPPORTS STRAIGHT, CURVES, & S-CURVES) ---
 def detect_lanes(img):
     height, width = img.shape[:2]
+
+    # 1. Edge / lane pixel detection
     gray = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 50, 150)
 
-    mask = np.zeros_like(edges)
-    region = np.array([[
-        (0, height - 1),
-        (int(width * 0.42), int(height * 0.6)),
-        (int(width * 0.58), int(height * 0.6)),
-        (width - 1, height - 1)
-    ]], dtype=np.int32)
-    cv2.fillPoly(mask, region, 255)
-    edges = cv2.bitwise_and(edges, mask)
+    # 2. Bird's-eye perspective transform (adjust src points if camera angle changes)
+    src = np.float32([
+        [width * 0.40, height * 0.60],  # Top-left of road trapezoid
+        [width * 0.60, height * 0.60],  # Top-right of road trapezoid
+        [width * 0.05, height - 1],     # Bottom-left
+        [width * 0.95, height - 1]      # Bottom-right
+    ])
+    dst = np.float32([
+        [width * 0.25, 0],
+        [width * 0.75, 0],
+        [width * 0.25, height],
+        [width * 0.75, height]
+    ])
 
-    segments = cv2.HoughLinesP(
-        edges, 1, np.pi / 180,
-        threshold=30,
-        minLineLength=max(20, height // 20),
-        maxLineGap=max(15, height // 25)
-    )
+    M = cv2.getPerspectiveTransform(src, dst)
+    Minv = cv2.getPerspectiveTransform(dst, src)
+    warped = cv2.warpPerspective(edges, M, (width, height))
 
-    left = []
-    right = []
-    if segments is not None:
-        for segment in segments:
-            x1, y1, x2, y2 = segment[0]
-            if x1 == x2:
-                continue
-            slope = (y2 - y1) / (x2 - x1)
-            if slope < -0.4:
-                left.append((x1, y1, x2, y2))
-            elif slope > 0.4:
-                right.append((x1, y1, x2, y2))
+    # 3. Histogram on bottom half to find left & right lane starting X positions
+    histogram = np.sum(warped[height // 2:, :], axis=0)
+    midpoint = width // 2
+    leftx_base = np.argmax(histogram[:midpoint])
+    rightx_base = np.argmax(histogram[midpoint:]) + midpoint
 
-    left_line = average_line(left, height)
-    right_line = average_line(right, height)
+    # 4. Sliding windows to trace curves & S-curves upward
+    n_windows = 9
+    window_height = height // n_windows
+    nonzero = warped.nonzero()
+    nonzeroy = np.array(nonzero[0])
+    nonzerox = np.array(nonzero[1])
 
-    if left_line:
-        cv2.line(img, left_line[0], left_line[1], (0, 255, 0), 3)
-    if right_line:
-        cv2.line(img, right_line[0], right_line[1], (0, 255, 0), 3)
+    leftx_current = leftx_base
+    rightx_current = rightx_base
+    margin = int(width * 0.12)   # Search width around each window
+    minpix = 25                  # Min pixels to recenter window
 
-    if left_line and right_line:
-        bottom_x = (left_line[0][0] + right_line[0][0]) // 2
-        top_x = (left_line[1][0] + right_line[1][0]) // 2
-        cv2.line(img, (bottom_x, height - 1), (top_x, int(height * 0.6)), (0, 0, 255), 3)
+    left_lane_inds = []
+    right_lane_inds = []
 
-    return img
+    for window in range(n_windows):
+        win_y_low = height - (window + 1) * window_height
+        win_y_high = height - window * window_height
+
+        win_xleft_low = leftx_current - margin
+        win_xleft_high = leftx_current + margin
+        win_xright_low = rightx_current - margin
+        win_xright_high = rightx_current + margin
+
+        good_left = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
+                     (nonzerox >= win_xleft_low) & (nonzerox < win_xleft_high)).nonzero()[0]
+        good_right = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
+                      (nonzerox >= win_xright_low) & (nonzerox < win_xright_high)).nonzero()[0]
+
+        left_lane_inds.append(good_left)
+        right_lane_inds.append(good_right)
+
+        # Shift window center to follow the curve
+        if len(good_left) > minpix:
+            leftx_current = int(np.mean(nonzerox[good_left]))
+        if len(good_right) > minpix:
+            rightx_current = int(np.mean(nonzerox[good_right]))
+
+    left_lane_inds = np.concatenate(left_lane_inds)
+    right_lane_inds = np.concatenate(right_lane_inds)
+
+    # Create blank overlay in bird's-eye space
+    warp_overlay = np.zeros_like(img)
+    ploty = np.linspace(0, height - 1, height)
+
+    left_fitx = None
+    right_fitx = None
+
+    # 5. Fit 2nd-degree polynomials (handles straight lines, curves, and S-curves)
+    if len(left_lane_inds) > 50:
+        left_fit = np.polyfit(nonzeroy[left_lane_inds], nonzerox[left_lane_inds], 2)
+        left_fitx = left_fit[0] * ploty**2 + left_fit[1] * ploty + left_fit[2]
+        pts_left = np.array([np.transpose(np.vstack([left_fitx, ploty]))], dtype=np.int32)
+        cv2.polylines(warp_overlay, pts_left, isClosed=False, color=(0, 255, 0), thickness=8)
+
+    if len(right_lane_inds) > 50:
+        right_fit = np.polyfit(nonzeroy[right_lane_inds], nonzerox[right_lane_inds], 2)
+        right_fitx = right_fit[0] * ploty**2 + right_fit[1] * ploty + right_fit[2]
+        pts_right = np.array([np.transpose(np.vstack([right_fitx, ploty]))], dtype=np.int32)
+        cv2.polylines(warp_overlay, pts_right, isClosed=False, color=(0, 255, 0), thickness=8)
+
+    # 6. Draw curved red center lane when both lanes are found
+    if left_fitx is not None and right_fitx is not None:
+        center_fitx = (left_fitx + right_fitx) / 2
+        pts_center = np.array([np.transpose(np.vstack([center_fitx, ploty]))], dtype=np.int32)
+        cv2.polylines(warp_overlay, pts_center, isClosed=False, color=(0, 0, 255), thickness=6)
+
+    # 7. Unwarp the overlay back onto the original camera perspective
+    unwarped_overlay = cv2.warpPerspective(warp_overlay, Minv, (width, height))
+    return cv2.addWeighted(img, 1.0, unwarped_overlay, 1.0, 0)
 
 
 # --- CAMERA STREAMING ---
