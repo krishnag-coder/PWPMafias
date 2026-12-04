@@ -82,7 +82,9 @@ class LaneDetector:
                  smoothing=0.45,           # 0 = frozen, 1 = no smoothing
                  max_missed_frames=8,      # keep a lost lane alive this long
                  expected_lane_width_frac=0.60,
-                 lookahead_frac=0.60):     # row (in bird's-eye) used for steering
+                 lookahead_frac=0.60,      # row (in bird's-eye) used for steering
+                 process_width=320,        # detection runs on a copy this wide (speed)
+                 line_end_smoothing=0.15): # how fast the drawn line ends may move
         self.src_frac = np.float32(src)
         self.dst_x = dst_x
         self.min_contrast = min_contrast
@@ -97,6 +99,12 @@ class LaneDetector:
         self.max_missed = max_missed_frames
         self.expected_lane_width_frac = expected_lane_width_frac
         self.lookahead_frac = lookahead_frac
+        self.process_width = process_width
+        self.end_alpha = line_end_smoothing
+        # Pixel-count settings above are given for a 640-px-wide image and are
+        # rescaled to the processing size in _ensure_geometry().
+        self._base = dict(min_line_width=min_line_width, minpix=minpix,
+                          min_fit_pixels=min_fit_pixels)
 
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self._size = None
@@ -105,6 +113,7 @@ class LaneDetector:
         self.lane_width = None
         self.last_info = {}
         self.last_debug = None
+        self.want_debug = False
 
     # ------------------------------------------------------------------ setup
     def reset(self):
@@ -115,6 +124,10 @@ class LaneDetector:
         if self._size == (w, h):
             return
         self._size = (w, h)
+        sc = w / 640.0
+        self.min_line_width = max(1, int(np.ceil(self._base["min_line_width"] * sc)))
+        self.minpix = max(4, int(self._base["minpix"] * sc * sc))
+        self.min_fit_pixels = max(20, int(self._base["min_fit_pixels"] * sc * sc))
         src = self.src_frac * np.float32([w - 1, h - 1])
         x0, x1 = self.dst_x
         dst = np.float32([[w * x0, 0], [w * x1, 0], [w * x0, h - 1], [w * x1, h - 1]])
@@ -129,7 +142,7 @@ class LaneDetector:
         h, w = frame.shape[:2]
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         gray = self._clahe.apply(gray)
-        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+        gray = cv2.GaussianBlur(gray, (5, 5) if w >= 480 else (3, 3), 0)
 
         # Local background = big box blur. Lines stand out from it whether they
         # are darker or lighter than the floor.
@@ -215,6 +228,9 @@ class LaneDetector:
     def _fit(self, xs, ys, h):
         if len(xs) < self.min_fit_pixels:
             return None
+        if len(xs) > 2000:                       # plenty for a fit; keeps it fast
+            pick = np.linspace(0, len(xs) - 1, 2000).astype(int)
+            xs, ys = xs[pick], ys[pick]
         span = ys.max() - ys.min()
         if span < h * 0.12:
             return None
@@ -275,8 +291,9 @@ class LaneDetector:
         a = self.alpha
         if track.active:
             track.coeffs = (1 - a) * track.coeffs + a * det["coeffs"]
-            track.y_top = (1 - a) * track.y_top + a * det["y_top"]
-            track.y_bot = (1 - a) * track.y_bot + a * det["y_bot"]
+            e = self.end_alpha
+            track.y_top = (1 - e) * track.y_top + e * det["y_top"]
+            track.y_bot = (1 - e) * track.y_bot + e * det["y_bot"]
         else:
             track.coeffs = det["coeffs"].copy()
             track.y_top, track.y_bot = det["y_top"], det["y_bot"]
@@ -353,11 +370,22 @@ class LaneDetector:
 
     # ------------------------------------------------------- main entry point
     def process(self, frame, draw=True):
-        """Return (annotated_frame, info_dict)."""
-        h, w = frame.shape[:2]
+        """Return (annotated_frame, info_dict).
+
+        Detection runs on a downscaled copy (process_width) for speed; the
+        lines are drawn on the full-resolution frame.
+        """
+        full_h, full_w = frame.shape[:2]
+        if self.process_width and full_w > self.process_width:
+            sc = self.process_width / float(full_w)
+            small = cv2.resize(frame, (self.process_width, int(round(full_h * sc))),
+                               interpolation=cv2.INTER_AREA)
+        else:
+            small = frame
+        h, w = small.shape[:2]
         self._ensure_geometry(w, h)
 
-        binary = self.make_binary(frame)
+        binary = self.make_binary(small)
         warped = cv2.warpPerspective(binary, self.M, (w, h), flags=cv2.INTER_NEAREST)
         nzy, nzx = warped.nonzero()
 
@@ -438,163 +466,219 @@ class LaneDetector:
         return out, info
 
     # ------------------------------------------------------- drawing
+    def _to_camera(self, xs, ys, sx, sy):
+        """Bird's-eye points -> full-resolution camera pixel coordinates."""
+        pts = np.column_stack([xs, ys]).astype(np.float32).reshape(-1, 1, 2)
+        cam = cv2.perspectiveTransform(pts, self.Minv).reshape(-1, 2)
+        cam[:, 0] *= sx
+        cam[:, 1] *= sy
+        return np.round(cam).astype(np.int32)
+
     def _draw(self, frame, warped, center_x, center_y, windows, info):
-        h, w = frame.shape[:2]
-        overlay = np.zeros_like(frame) if frame.ndim == 3 else np.zeros((h, w, 3), np.uint8)
-        lane_pts = {}
-        for name, track in (("left", self.left), ("right", self.right)):
+        h, w = warped.shape[:2]
+        out = frame.copy() if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        sx, sy = out.shape[1] / float(w), out.shape[0] / float(h)
+        thick = max(2, int(round(out.shape[1] / 160)))
+
+        bev_lines = []
+        for track in (self.left, self.right):
             if not track.active:
                 continue
-            bot = h if track.y_bot > h * 0.75 else int(track.y_bot)
-            ys = np.arange(int(max(0, track.y_top)), bot, dtype=float)
-            pts = np.column_stack([track.x(ys), ys]).astype(np.int32)
-            lane_pts[name] = pts
-
-        if "left" in lane_pts and "right" in lane_pts:
-            y0 = max(lane_pts["left"][0, 1], lane_pts["right"][0, 1])
-            y1 = min(lane_pts["left"][-1, 1], lane_pts["right"][-1, 1])
-            lp = lane_pts["left"][(lane_pts["left"][:, 1] >= y0) & (lane_pts["left"][:, 1] <= y1)]
-            rp = lane_pts["right"][(lane_pts["right"][:, 1] >= y0) & (lane_pts["right"][:, 1] <= y1)]
-            if len(lp) > 1 and len(rp) > 1:
-                cv2.fillPoly(overlay, [np.vstack([lp, rp[::-1]])], (0, 70, 0))
-        for pts in lane_pts.values():
-            cv2.polylines(overlay, [pts], False, (0, 255, 0), 10)
+            bot = h if track.y_bot > h * 0.75 else track.y_bot
+            ys = np.linspace(max(0.0, track.y_top), bot - 1, 40)
+            xs = track.x(ys)
+            bev_lines.append((xs, ys, (0, 255, 0)))
         if center_x is not None:
-            cpts = np.column_stack([center_x, center_y]).astype(np.int32)
-            cv2.polylines(overlay, [cpts], False, (0, 0, 255), 8)
+            step = max(1, len(center_y) // 40)
+            bev_lines.append((center_x[::step], center_y[::step], (0, 0, 255)))
 
-        unwarped = cv2.warpPerspective(overlay, self.Minv, (w, h))
-        base = frame if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-        out = cv2.addWeighted(base, 1.0, unwarped, 1.0, 0)
+        for xs, ys, color in bev_lines:
+            pts = self._to_camera(xs, ys, sx, sy)
+            cv2.polylines(out, [pts], False, color, thick, cv2.LINE_AA)
 
         txt = "L:%s R:%s" % ("Y" if info["left_tracked"] else "-",
                              "Y" if info["right_tracked"] else "-")
         if info["offset"] is not None:
             txt += "  offset %+.2f  heading %+.1f deg" % (info["offset"], info["heading_deg"] or 0.0)
-        cv2.putText(out, txt, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
-        cv2.putText(out, txt, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+        cv2.rectangle(out, (6, 8), (14 + tw, 16 + th), (0, 0, 0), -1)
+        cv2.putText(out, txt, (10, 12 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (255, 255, 255), 1, cv2.LINE_AA)
 
-        # Debug view: bird's-eye mask + search windows + fitted curves.
-        dbg = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)
-        for x0, y0, x1, y1 in windows:
-            cv2.rectangle(dbg, (x0, y0), (x1, y1), (255, 200, 0), 1)
-        dbg = cv2.addWeighted(dbg, 1.0, overlay, 0.8, 0)
-        self.last_debug = dbg
+        # Debug view (small, bird's-eye): line mask + search windows + fits.
+        if self.want_debug:
+            dbg = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)
+            for x0, y0, x1, y1 in windows:
+                cv2.rectangle(dbg, (x0, y0), (x1, y1), (255, 200, 0), 1)
+            for xs, ys, color in bev_lines:
+                pts = np.column_stack([xs, ys]).astype(np.int32)
+                cv2.polylines(dbg, [pts], False, color, 2)
+            self.last_debug = dbg
         return out
-
 
 
 # Grayscale-only lane detector (no color detection). Tune values here if
 # needed; open /video_feed_debug to see what the detector "sees".
 lane_detector = LaneDetector(
-    min_contrast=18,      # raise if the floor texture is picked up as lines
-    min_line_width=5,     # raise if grout lines show up in the debug view
-    max_gap_windows=4,    # how big a break in a line to bridge
-    smoothing=0.45,       # lower = steadier, higher = faster to react
+    min_contrast=18,        # raise if the floor texture is picked up as lines
+    min_line_width=5,       # raise if grout lines show up in the debug view
+    max_gap_windows=4,      # how big a break in a line to bridge
+    smoothing=0.35,         # lower = steadier lines, higher = reacts faster
+    max_missed_frames=12,   # frames a lost lane is remembered
+    process_width=320,      # lower (e.g. 256) = faster, higher = more detail
 )
 
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
+CAMERA_FPS = 30
+JPEG_QUALITY = 70           # lower = smaller/faster stream
 
-# --- CAMERA STREAMING ---
+
+# --- CAMERA + DETECTION PIPELINE ---
+class FrameChannel:
+    """Holds the newest JPEG of one stream; viewers wait for the next one."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.jpeg = None
+        self.seq = 0
+        self.last_request = 0.0
+
+    def publish(self, jpeg):
+        with self.cond:
+            self.jpeg = jpeg
+            self.seq += 1
+            self.cond.notify_all()
+
+    def wanted(self):
+        # Only spend CPU encoding a stream if someone watched it recently.
+        return time.time() - self.last_request < 2.0
+
+    def stream(self):
+        last = -1
+        while True:
+            with self.cond:
+                self.last_request = time.time()
+                self.cond.wait_for(lambda: self.jpeg is not None and self.seq != last,
+                                   timeout=1.0)
+                if self.seq == last or self.jpeg is None:
+                    continue
+                last, jpeg = self.seq, self.jpeg
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + jpeg + b'\r\n')
+
+
+def _encode(img):
+    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+    return buf.tobytes() if ok else None
+
+
 class VideoCamera:
-    def __init__(self, detector):
-        self.video = cv2.VideoCapture(0)
-        self.detector = detector
-        self.grabbed, self.frame = self.video.read()
-        self.frame_id = 0
-        self.running = True
-        self.lock = threading.Lock()
-        self.detect_lock = threading.Lock()
-        self._processed_id = -1
-        self._lane_jpeg = None
-        self._debug_jpeg = None
-        self.thread = threading.Thread(target=self.update, args=())
-        self.thread.daemon = True
-        self.thread.start()
+    """Two background threads:
 
-    def __del__(self):
+    * capture thread - reads the camera as fast as it delivers and keeps only
+      the newest frame (old frames are dropped, so there is no growing lag).
+    * detect thread  - always works on the newest frame, never on a backlog,
+      and publishes the result. Video streams just send what is ready, so a
+      slow browser never slows the detector and vice versa.
+    """
+
+    def __init__(self, detector, index=0):
+        self.detector = detector
+        self.video = cv2.VideoCapture(index)
+        self.video.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+        self.video.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+        self.video.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+        self.video.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # don't queue stale frames
+
+        self.raw = FrameChannel()
+        self.lanes = FrameChannel()
+        self.debug = FrameChannel()
+        self.info_lock = threading.Lock()
+        self.info = {}
+        self.fps = 0.0
+
+        self._frame = None
+        self._frame_id = 0
+        self._new_frame = threading.Condition()
+        self.running = True
+        for target in (self._capture_loop, self._detect_loop):
+            t = threading.Thread(target=target, daemon=True)
+            t.start()
+
+    def stop(self):
         self.running = False
         if self.video.isOpened():
             self.video.release()
 
-    def update(self):
+    def _capture_loop(self):
         while self.running:
-            if self.video.isOpened():
-                grabbed, frame = self.video.read()
-                with self.lock:
-                    self.grabbed = grabbed
-                    self.frame = frame
-                    self.frame_id += 1
-            time.sleep(0.01)
+            ok, frame = self.video.read() if self.video.isOpened() else (False, None)
+            if not ok or frame is None:
+                time.sleep(0.05)
+                continue
+            with self._new_frame:
+                self._frame = frame
+                self._frame_id += 1
+                self._new_frame.notify_all()
+            if self.raw.wanted():
+                self.raw.publish(_encode(frame))
 
-    def _latest(self):
-        with self.lock:
-            if not self.grabbed or self.frame is None:
-                return None, None
-            return self.frame.copy(), self.frame_id
+    def _detect_loop(self):
+        last_id = -1
+        t_prev = time.time()
+        while self.running:
+            with self._new_frame:
+                self._new_frame.wait_for(
+                    lambda: self._frame is not None and self._frame_id != last_id, timeout=1.0)
+                if self._frame is None or self._frame_id == last_id:
+                    continue
+                frame, last_id = self._frame, self._frame_id
 
-    def get_raw_frame(self):
-        frame, _ = self._latest()
-        if frame is None:
-            return None
-        ret, jpeg = cv2.imencode('.jpg', frame)
-        return jpeg.tobytes()
+            self.detector.want_debug = self.debug.wanted()
+            try:
+                annotated, info = self.detector.process(frame)
+            except Exception as exc:          # never let one bad frame kill the thread
+                print("lane detection error:", exc)
+                self.detector.reset()
+                continue
 
-    def _process_latest(self):
-        """Run the detector once per new camera frame, shared by all viewers.
+            now = time.time()
+            self.fps = 0.9 * self.fps + 0.1 * (1.0 / max(1e-3, now - t_prev))
+            t_prev = now
+            info = dict(info, fps=round(self.fps, 1))
+            with self.info_lock:
+                self.info = info
 
-        The detector remembers previous frames (that is how it bridges breaks),
-        so it must see each frame once, in order - not once per browser tab.
-        """
-        frame, fid = self._latest()
-        if frame is None:
-            return
-        with self.detect_lock:
-            if fid == self._processed_id:
-                return
-            processed, _info = self.detector.process(frame)
-            self._lane_jpeg = cv2.imencode('.jpg', processed)[1].tobytes()
-            if self.detector.last_debug is not None:
-                self._debug_jpeg = cv2.imencode('.jpg', self.detector.last_debug)[1].tobytes()
-            self._processed_id = fid
+            if self.lanes.wanted():
+                self.lanes.publish(_encode(annotated))
+            if self.detector.want_debug and self.detector.last_debug is not None:
+                self.debug.publish(_encode(self.detector.last_debug))
 
-    def get_lane_frame(self):
-        self._process_latest()
-        return self._lane_jpeg
-
-    def get_debug_frame(self):
-        self._process_latest()
-        return self._debug_jpeg
+    def lane_info(self):
+        with self.info_lock:
+            return dict(self.info)
 
 
 pi_camera = VideoCamera(lane_detector)
 
-
-def gen_frames(frame_provider):
-    while True:
-        frame = frame_provider()
-        if frame is not None:
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
-        time.sleep(0.02)   # don't spin the CPU between camera frames
+STREAM = 'multipart/x-mixed-replace; boundary=frame'
 
 
 @app.route('/video_feed_lanes')
 def video_feed_lanes():
-    return Response(gen_frames(pi_camera.get_lane_frame),
-                    mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(pi_camera.lanes.stream(), mimetype=STREAM)
 
 
 @app.route('/video_feed_raw')
 def video_feed_raw():
-    return Response(gen_frames(pi_camera.get_raw_frame),
-                    mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(pi_camera.raw.stream(), mimetype=STREAM)
 
 
 @app.route('/video_feed_debug')
 def video_feed_debug():
     """Bird's-eye view of the line mask, search windows and fitted lanes."""
-    return Response(gen_frames(pi_camera.get_debug_frame),
-                    mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(pi_camera.debug.stream(), mimetype=STREAM)
 
 
 @app.route('/lane_status')
@@ -603,9 +687,9 @@ def lane_status():
 
     offset: lane center relative to the robot, about -1 (far left) .. +1 (far right)
     heading_deg: direction of the center line; + = bending right
+    fps: how many frames per second the detector is processing
     """
-    pi_camera._process_latest()
-    return jsonify(lane_detector.last_info)
+    return jsonify(pi_camera.lane_info())
 
 
 # --- ROBOT CONTROL ---
