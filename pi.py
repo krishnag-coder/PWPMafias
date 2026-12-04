@@ -3,11 +3,12 @@ import cv2
 import numpy as np
 import threading
 import time
+import math
 from PCA9685 import PCA9685
 
 app = Flask(__name__)
 
-# --- LANE DETECTION (POINT-SLOPE FORM) ---
+# --- STABILIZED LANE DETECTION (WEIGHTED POINT-SLOPE FORM) ---
 def detect_lanes(img):
     height, width = img.shape[:2]
 
@@ -15,7 +16,7 @@ def detect_lanes(img):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # 2. Canny Edge Detection
+    # 2. Canny Edge Detection (Detects ALL sharp edges)
     edges = cv2.Canny(blur, 50, 150)
 
     # 3. Trapezoid Region of Interest (ROI)
@@ -29,95 +30,105 @@ def detect_lanes(img):
     cv2.fillPoly(mask, vertices, 255)
     masked_edges = cv2.bitwise_and(edges, mask)
 
-    # 4. Hough Transform
+    # 4. Hough Transform (Tuned for cleaner tape edges)
     lines = cv2.HoughLinesP(
         masked_edges, 
         rho=2, 
         theta=np.pi/180, 
-        threshold=30, 
-        minLineLength=20, 
-        maxLineGap=150
+        threshold=40, 
+        minLineLength=40,  # Increased to ignore tiny specs of noise
+        maxLineGap=50      # Decreased to prevent jumping across gaps to noise
     )
 
-    # Lists to hold the extended X coordinates for the top and bottom of the screen
-    left_x_bottoms, left_x_tops = [], []
-    right_x_bottoms, right_x_tops = [], []
+    # Variables for weighted averages
+    left_lines_data = []  # Store (slope, midpoint_x, midpoint_y, length)
+    right_lines_data = []
 
     y_bottom = height
-    y_top = int(height * 0.5) # Stop drawing at the middle of the horizon
+    y_top = int(height * 0.55) # Draw up to the horizon
 
     line_img = np.zeros_like(img)
 
-    # 5. Point-Slope Extrapolation for ALL lines
+    # 5. Extract Point-Slope Data for ALL lines
     if lines is not None:
         for line in lines:
             x1, y1, x2, y2 = line[0]
             
-            if x1 == x2: # Prevent division by zero (vertical line)
+            if x1 == x2: # Prevent division by zero
                 continue
             
-            # Calculate slope (m)
+            # Draw ALL detected raw edges in Cyan so you can see what the robot sees
+            cv2.line(line_img, (x1, y1), (x2, y2), (255, 255, 0), 2)
+            
+            # Calculate length, slope (m), and midpoint (x, y)
+            length = math.sqrt((x2 - x1)**2 + (y2 - y1)**2)
             m = (y2 - y1) / (x2 - x1)
+            mid_x = (x1 + x2) / 2
+            mid_y = (y1 + y2) / 2
 
-            # Ignore flat horizontal noise
+            # Ignore extremely flat noise
             if -0.3 < m < 0.3:
                 continue
 
-            # --- POINT-SLOPE FORMULA ---
-            # Standard: y - y1 = m(x - x1)
-            # Rearranged to solve for x: x = ((y - y1) / m) + x1
-            
-            x_bottom_ext = int(((y_bottom - y1) / m) + x1)
-            x_top_ext = int(((y_top - y1) / m) + x1)
+            # Sort into left or right lane based on slope
+            if m < -0.3: 
+                left_lines_data.append((m, mid_x, mid_y, length))
+            elif m > 0.3: 
+                right_lines_data.append((m, mid_x, mid_y, length))
 
-            # Categorize into Left or Right Lane based on slope
-            if m < -0.3: # Left lane (negative slope in image coordinates)
-                left_x_bottoms.append(x_bottom_ext)
-                left_x_tops.append(x_top_ext)
-                # Draw the individual line segment lightly
-                cv2.line(line_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
-                
-            elif m > 0.3: # Right lane (positive slope in image coordinates)
-                right_x_bottoms.append(x_bottom_ext)
-                right_x_tops.append(x_top_ext)
-                # Draw the individual line segment lightly
-                cv2.line(line_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
+    # Helper function to process weighted point-slope math
+    def get_weighted_line(lane_data):
+        if len(lane_data) == 0:
+            return None
+        
+        # Calculate weighted averages based on line length
+        total_weight = sum(item[3] for item in lane_data)
+        avg_m = sum(item[0] * item[3] for item in lane_data) / total_weight
+        avg_x = sum(item[1] * item[3] for item in lane_data) / total_weight
+        avg_y = sum(item[2] * item[3] for item in lane_data) / total_weight
+        
+        # Extrapolate using the rearranged Point-Slope formula: x = ((y - y1) / m) + x1
+        try:
+            x_bottom = int(((y_bottom - avg_y) / avg_m) + avg_x)
+            x_top = int(((y_top - avg_y) / avg_m) + avg_x)
+            return (x_bottom, y_bottom, x_top, y_top)
+        except Exception:
+            return None
 
-    # 6. Average the Point-Slope results to draw the final solid lanes
+    # 6. Generate the final stabilized lines
+    left_lane = get_weighted_line(left_lines_data)
+    right_lane = get_weighted_line(right_lines_data)
+
     left_line_drawn = False
     right_line_drawn = False
 
-    avg_left_bottom_x, avg_left_top_x = 0, 0
-    avg_right_bottom_x, avg_right_top_x = 0, 0
-
-    if len(left_x_bottoms) > 0:
-        avg_left_bottom_x = int(np.mean(left_x_bottoms))
-        avg_left_top_x = int(np.mean(left_x_tops))
-        cv2.line(line_img, (avg_left_bottom_x, y_bottom), (avg_left_top_x, y_top), (0, 255, 0), 10)
+    if left_lane:
+        cv2.line(line_img, (left_lane[0], left_lane[1]), (left_lane[2], left_lane[3]), (0, 255, 0), 10)
         left_line_drawn = True
 
-    if len(right_x_bottoms) > 0:
-        avg_right_bottom_x = int(np.mean(right_x_bottoms))
-        avg_right_top_x = int(np.mean(right_x_tops))
-        cv2.line(line_img, (avg_right_bottom_x, y_bottom), (avg_right_top_x, y_top), (0, 255, 0), 10)
+    if right_lane:
+        cv2.line(line_img, (right_lane[0], right_lane[1]), (right_lane[2], right_lane[3]), (0, 255, 0), 10)
         right_line_drawn = True
 
-    # 7. Predict the Center Line
+    # 7. Predict the Center Line based on the stabilized edges
     if left_line_drawn and right_line_drawn:
-        x_bottom_center = int((avg_left_bottom_x + avg_right_bottom_x) / 2)
-        x_top_center = int((avg_left_top_x + avg_right_top_x) / 2)
+        x_bottom_center = int((left_lane[0] + right_lane[0]) / 2)
+        x_top_center = int((left_lane[2] + right_lane[2]) / 2)
         cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
         
     elif left_line_drawn:
         lane_width = int(width * 0.45) 
-        cv2.line(line_img, (avg_left_bottom_x + lane_width, y_bottom), (avg_left_top_x + lane_width, y_top), (0, 0, 255), 8)
+        cv2.line(line_img, (left_lane[0] + lane_width, y_bottom), (left_lane[2] + lane_width, y_top), (0, 0, 255), 8)
         
     elif right_line_drawn:
         lane_width = int(width * 0.45)
-        cv2.line(line_img, (avg_right_bottom_x - lane_width, y_bottom), (avg_right_top_x - lane_width, y_top), (0, 0, 255), 8)
+        cv2.line(line_img, (right_lane[0] - lane_width, y_bottom), (right_lane[2] - lane_width, y_top), (0, 0, 255), 8)
 
-    # Overlay on the original frame
-    return cv2.addWeighted(img, 1.0, line_img, 1.0, 0)
+    # Optional: Draw the trapezoid lightly so you can verify what the camera is focusing on
+    cv2.polylines(line_img, [vertices], isClosed=True, color=(100, 100, 100), thickness=2)
+
+    # Overlay everything onto the original frame
+    return cv2.addWeighted(img, 0.8, line_img, 1.0, 0)
 
 
 # --- CAMERA STREAMING ---
