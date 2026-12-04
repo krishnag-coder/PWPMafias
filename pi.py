@@ -7,21 +7,19 @@ from PCA9685 import PCA9685
 
 app = Flask(__name__)
 
-# --- NEW LANE DETECTION (GRAYSCALE + TRAPEZOID + SLOPE-INTERCEPT) ---
+# --- LANE DETECTION (POINT-SLOPE FORM) ---
 def detect_lanes(img):
     height, width = img.shape[:2]
 
-    # 1. Convert to grayscale and blur (NO COLOR DETECTION)
+    # 1. Grayscale and Blur
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
     # 2. Canny Edge Detection
     edges = cv2.Canny(blur, 50, 150)
 
-    # 3. Trapezoid Region of Interest (ROI) Mask
+    # 3. Trapezoid Region of Interest (ROI)
     mask = np.zeros_like(edges)
-    
-    # Define trapezoid vertices (Bottom wide, top narrow)
     bottom_left = (int(width * 0.05), height)
     bottom_right = (int(width * 0.95), height)
     top_left = (int(width * 0.35), int(height * 0.5))
@@ -29,11 +27,9 @@ def detect_lanes(img):
     
     vertices = np.array([[bottom_left, top_left, top_right, bottom_right]], dtype=np.int32)
     cv2.fillPoly(mask, vertices, 255)
-    
-    # Apply the mask to the edges
     masked_edges = cv2.bitwise_and(edges, mask)
 
-    # 4. Hough Transform to find line segments
+    # 4. Hough Transform
     lines = cv2.HoughLinesP(
         masked_edges, 
         rho=2, 
@@ -43,84 +39,85 @@ def detect_lanes(img):
         maxLineGap=150
     )
 
-    left_fit = []
-    right_fit = []
+    # Lists to hold the extended X coordinates for the top and bottom of the screen
+    left_x_bottoms, left_x_tops = [], []
+    right_x_bottoms, right_x_tops = [], []
 
-    # 5. Slope-Intercept separation
+    y_bottom = height
+    y_top = int(height * 0.5) # Stop drawing at the middle of the horizon
+
+    line_img = np.zeros_like(img)
+
+    # 5. Point-Slope Extrapolation for ALL lines
     if lines is not None:
         for line in lines:
             x1, y1, x2, y2 = line[0]
-            if x1 == x2:
-                continue # Avoid division by zero
             
-            slope = (y2 - y1) / (x2 - x1)
-            intercept = y1 - slope * x1
-
-            # Categorize based on slope (ignore perfectly horizontal lines)
-            if slope < -0.3: # Left lane
-                left_fit.append((slope, intercept))
-            elif slope > 0.3: # Right lane
-                right_fit.append((slope, intercept))
-
-    # Function to extend coordinates to the ends of the frame
-    def get_line_coords(fit, y_bottom, y_top):
-        if len(fit) == 0:
-            return None
-        
-        # Average the slopes and intercepts
-        fit_average = np.average(fit, axis=0)
-        slope, intercept = fit_average
-        
-        # Calculate x coordinates for the top and bottom of the frame
-        # y = m*x + b  ->  x = (y - b) / m
-        try:
-            x_bottom = int((y_bottom - intercept) / slope)
-            x_top = int((y_top - intercept) / slope)
-        except OverflowError: # Fallback for extreme vertical lines
-            return None
+            if x1 == x2: # Prevent division by zero (vertical line)
+                continue
             
-        return ((x_bottom, y_bottom), (x_top, y_top))
+            # Calculate slope (m)
+            m = (y2 - y1) / (x2 - x1)
 
-    # We want lines to span from the very bottom to the very top of the frame
-    y_bottom = height
-    y_top = 0
+            # Ignore flat horizontal noise
+            if -0.3 < m < 0.3:
+                continue
 
-    left_line = get_line_coords(left_fit, y_bottom, y_top)
-    right_line = get_line_coords(right_fit, y_bottom, y_top)
+            # --- POINT-SLOPE FORMULA ---
+            # Standard: y - y1 = m(x - x1)
+            # Rearranged to solve for x: x = ((y - y1) / m) + x1
+            
+            x_bottom_ext = int(((y_bottom - y1) / m) + x1)
+            x_top_ext = int(((y_top - y1) / m) + x1)
 
-    # 6. Draw the lines
-    line_img = np.zeros_like(img)
-    
-    if left_line is not None:
-        cv2.line(line_img, left_line[0], left_line[1], (0, 255, 0), 10)
-    if right_line is not None:
-        cv2.line(line_img, right_line[0], right_line[1], (0, 255, 0), 10)
+            # Categorize into Left or Right Lane based on slope
+            if m < -0.3: # Left lane (negative slope in image coordinates)
+                left_x_bottoms.append(x_bottom_ext)
+                left_x_tops.append(x_top_ext)
+                # Draw the individual line segment lightly
+                cv2.line(line_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
+                
+            elif m > 0.3: # Right lane (positive slope in image coordinates)
+                right_x_bottoms.append(x_bottom_ext)
+                right_x_tops.append(x_top_ext)
+                # Draw the individual line segment lightly
+                cv2.line(line_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
 
-    # 7. Draw the Predicted Center Line
-    if left_line is not None and right_line is not None:
-        # Both lanes detected
-        x_bottom_center = int((left_line[0][0] + right_line[0][0]) / 2)
-        x_top_center = int((left_line[1][0] + right_line[1][0]) / 2)
+    # 6. Average the Point-Slope results to draw the final solid lanes
+    left_line_drawn = False
+    right_line_drawn = False
+
+    avg_left_bottom_x, avg_left_top_x = 0, 0
+    avg_right_bottom_x, avg_right_top_x = 0, 0
+
+    if len(left_x_bottoms) > 0:
+        avg_left_bottom_x = int(np.mean(left_x_bottoms))
+        avg_left_top_x = int(np.mean(left_x_tops))
+        cv2.line(line_img, (avg_left_bottom_x, y_bottom), (avg_left_top_x, y_top), (0, 255, 0), 10)
+        left_line_drawn = True
+
+    if len(right_x_bottoms) > 0:
+        avg_right_bottom_x = int(np.mean(right_x_bottoms))
+        avg_right_top_x = int(np.mean(right_x_tops))
+        cv2.line(line_img, (avg_right_bottom_x, y_bottom), (avg_right_top_x, y_top), (0, 255, 0), 10)
+        right_line_drawn = True
+
+    # 7. Predict the Center Line
+    if left_line_drawn and right_line_drawn:
+        x_bottom_center = int((avg_left_bottom_x + avg_right_bottom_x) / 2)
+        x_top_center = int((avg_left_top_x + avg_right_top_x) / 2)
         cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
-    elif left_line is not None:
-        # Only left lane detected - predict center based on average lane width offset
+        
+    elif left_line_drawn:
         lane_width = int(width * 0.45) 
-        x_bottom_center = left_line[0][0] + lane_width
-        x_top_center = left_line[1][0] + lane_width
-        cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
-    elif right_line is not None:
-        # Only right lane detected - predict center based on average lane width offset
+        cv2.line(line_img, (avg_left_bottom_x + lane_width, y_bottom), (avg_left_top_x + lane_width, y_top), (0, 0, 255), 8)
+        
+    elif right_line_drawn:
         lane_width = int(width * 0.45)
-        x_bottom_center = right_line[0][0] - lane_width
-        x_top_center = right_line[1][0] - lane_width
-        cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
+        cv2.line(line_img, (avg_right_bottom_x - lane_width, y_bottom), (avg_right_top_x - lane_width, y_top), (0, 0, 255), 8)
 
-    # Optional: Draw the trapezoid lightly so you can visualize the ROI on stream
-    cv2.polylines(line_img, [vertices], isClosed=True, color=(255, 255, 0), thickness=1)
-
-    # Combine original image with lines
-    result = cv2.addWeighted(img, 1.0, line_img, 1.0, 0)
-    return result
+    # Overlay on the original frame
+    return cv2.addWeighted(img, 1.0, line_img, 1.0, 0)
 
 
 # --- CAMERA STREAMING ---
@@ -216,7 +213,6 @@ class Robot:
         print(f"-> Robot Power System: {'ON' if self.powered_on else 'OFF'}")
         return self.powered_on
 
-    # Speeds lowered to 25 to allow continuous camera processing time
     def move_forward(self, speed=25):
         print(f"Moving Forward at speed {speed}")
         self.pwm.setDutycycle(self.PWMA, speed + 5)
@@ -270,7 +266,6 @@ class Robot:
                 "reason": "Robot system is off. Use 'play' to turn on."
             }, 400
 
-        # Slower fallback payload speed
         speed = payload.get("speed", 25)
 
         if command == "up":
