@@ -7,254 +7,120 @@ from PCA9685 import PCA9685
 
 app = Flask(__name__)
 
-
-# --- FINAL LANE DETECTION FUNCTION (STRAIGHT, CURVES, S-CURVES, 45° DIAGONALS, & SHARP 90° CORNERS) ---
+# --- NEW LANE DETECTION (GRAYSCALE + TRAPEZOID + SLOPE-INTERCEPT) ---
 def detect_lanes(img):
     height, width = img.shape[:2]
 
-    # 1. Filter specifically for BLUE painter's tape (ignores tan floor tiles & grout)
-    blurred = cv2.GaussianBlur(img, (5, 5), 0)
-    hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+    # 1. Convert to grayscale and blur (NO COLOR DETECTION)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    lower_blue = np.array([90, 40, 30])
-    upper_blue = np.array([140, 255, 220])
-    mask = cv2.inRange(hsv, lower_blue, upper_blue)
+    # 2. Canny Edge Detection
+    edges = cv2.Canny(blur, 50, 150)
 
-    kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    # 3. Trapezoid Region of Interest (ROI) Mask
+    mask = np.zeros_like(edges)
+    
+    # Define trapezoid vertices (Bottom wide, top narrow)
+    bottom_left = (int(width * 0.05), height)
+    bottom_right = (int(width * 0.95), height)
+    top_left = (int(width * 0.35), int(height * 0.5))
+    top_right = (int(width * 0.65), int(height * 0.5))
+    
+    vertices = np.array([[bottom_left, top_left, top_right, bottom_right]], dtype=np.int32)
+    cv2.fillPoly(mask, vertices, 255)
+    
+    # Apply the mask to the edges
+    masked_edges = cv2.bitwise_and(edges, mask)
 
-    # 2. Bird's-eye perspective transform
-    src = np.float32([
-        [width * 0.18, height * 0.63],
-        [width * 0.82, height * 0.63],
-        [0, height - 1],
-        [width - 1, height - 1]
-    ])
-    dst = np.float32([
-        [width * 0.20, 0],
-        [width * 0.80, 0],
-        [width * 0.20, height],
-        [width * 0.80, height]
-    ])
+    # 4. Hough Transform to find line segments
+    lines = cv2.HoughLinesP(
+        masked_edges, 
+        rho=2, 
+        theta=np.pi/180, 
+        threshold=30, 
+        minLineLength=20, 
+        maxLineGap=150
+    )
 
-    M = cv2.getPerspectiveTransform(src, dst)
-    Minv = cv2.getPerspectiveTransform(dst, src)
-    warped = cv2.warpPerspective(mask, M, (width, height))
+    left_fit = []
+    right_fit = []
 
-    # 3. Find two distinct lane peaks on bottom 40%
-    histogram = np.sum(warped[int(height * 0.60):, :], axis=0)
-    if histogram.max() == 0:
-        return img
+    # 5. Slope-Intercept separation
+    if lines is not None:
+        for line in lines:
+            x1, y1, x2, y2 = line[0]
+            if x1 == x2:
+                continue # Avoid division by zero
+            
+            slope = (y2 - y1) / (x2 - x1)
+            intercept = y1 - slope * x1
 
-    hist_smooth = np.convolve(histogram, np.ones(15) / 15, mode='same')
-    peak1 = int(np.argmax(hist_smooth))
+            # Categorize based on slope (ignore perfectly horizontal lines)
+            if slope < -0.3: # Left lane
+                left_fit.append((slope, intercept))
+            elif slope > 0.3: # Right lane
+                right_fit.append((slope, intercept))
 
-    exclusion = int(width * 0.22)
-    hist_second = hist_smooth.copy()
-    hist_second[max(0, peak1 - exclusion):min(width, peak1 + exclusion)] = 0
+    # Function to extend coordinates to the ends of the frame
+    def get_line_coords(fit, y_bottom, y_top):
+        if len(fit) == 0:
+            return None
+        
+        # Average the slopes and intercepts
+        fit_average = np.average(fit, axis=0)
+        slope, intercept = fit_average
+        
+        # Calculate x coordinates for the top and bottom of the frame
+        # y = m*x + b  ->  x = (y - b) / m
+        try:
+            x_bottom = int((y_bottom - intercept) / slope)
+            x_top = int((y_top - intercept) / slope)
+        except OverflowError: # Fallback for extreme vertical lines
+            return None
+            
+        return ((x_bottom, y_bottom), (x_top, y_top))
 
-    if hist_second.max() > 0:
-        peak2 = int(np.argmax(hist_second))
-        leftx_base, rightx_base = min(peak1, peak2), max(peak1, peak2)
-    else:
-        midpoint = width // 2
-        leftx_base = peak1 if peak1 < midpoint else None
-        rightx_base = peak1 if peak1 >= midpoint else None
+    # We want lines to span from the very bottom to the very top of the frame
+    y_bottom = height
+    y_top = 0
 
-    # 4. Sliding windows: stop tracing immediately if a lane exits the side edge or goes empty
-    n_windows = 12
-    window_height = height // n_windows
-    nonzero = warped.nonzero()
-    nonzeroy = np.array(nonzero[0])
-    nonzerox = np.array(nonzero[1])
+    left_line = get_line_coords(left_fit, y_bottom, y_top)
+    right_line = get_line_coords(right_fit, y_bottom, y_top)
 
-    margin = int(width * 0.14)
-    minpix = 25
+    # 6. Draw the lines
+    line_img = np.zeros_like(img)
+    
+    if left_line is not None:
+        cv2.line(line_img, left_line[0], left_line[1], (0, 255, 0), 10)
+    if right_line is not None:
+        cv2.line(line_img, right_line[0], right_line[1], (0, 255, 0), 10)
 
-    def trace_lane(start_x, other_base_x=None):
-        if start_x is None:
-            return np.array([], dtype=int), None
+    # 7. Draw the Predicted Center Line
+    if left_line is not None and right_line is not None:
+        # Both lanes detected
+        x_bottom_center = int((left_line[0][0] + right_line[0][0]) / 2)
+        x_top_center = int((left_line[1][0] + right_line[1][0]) / 2)
+        cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
+    elif left_line is not None:
+        # Only left lane detected - predict center based on average lane width offset
+        lane_width = int(width * 0.45) 
+        x_bottom_center = left_line[0][0] + lane_width
+        x_top_center = left_line[1][0] + lane_width
+        cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
+    elif right_line is not None:
+        # Only right lane detected - predict center based on average lane width offset
+        lane_width = int(width * 0.45)
+        x_bottom_center = right_line[0][0] - lane_width
+        x_top_center = right_line[1][0] - lane_width
+        cv2.line(line_img, (x_bottom_center, y_bottom), (x_top_center, y_top), (0, 0, 255), 8)
 
-        cur_x = start_x
-        inds = []
-        win_centers = []
-        empty_streak = 0
+    # Optional: Draw the trapezoid lightly so you can visualize the ROI on stream
+    cv2.polylines(line_img, [vertices], isClosed=True, color=(255, 255, 0), thickness=1)
 
-        for window in range(n_windows):
-            win_y_low = height - (window + 1) * window_height
-            win_y_high = height - window * window_height
-            win_y_mid = (win_y_low + win_y_high) / 2.0
-
-            good = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
-                    (nonzerox >= cur_x - margin) & (nonzerox < cur_x + margin)).nonzero()[0]
-
-            if len(good) > minpix:
-                empty_streak = 0
-                xs = nonzerox[good]
-                cur_x = int(np.mean(xs))
-                inds.append(good)
-                win_centers.append((cur_x, win_y_mid, xs.max() - xs.min()))
-
-                if cur_x <= 18 or cur_x >= width - 19:
-                    break
-            else:
-                empty_streak += 1
-                if empty_streak >= 2 and len(win_centers) >= 2:
-                    break
-
-        all_inds = np.concatenate(inds) if inds else np.array([], dtype=int)
-
-        # Check for sharp 90° L-corner on a vertical stem
-        l_corner = None
-        if len(win_centers) >= 3:
-            stem_xs = [c[0] for c in win_centers[:-1]]
-            stem_std = np.std(stem_xs)
-            top_x, top_y, top_span = win_centers[-1]
-
-            ended_early = top_y > height * 0.18
-            widened_or_jumped = (top_span > width * 0.10) or (abs(top_x - np.median(stem_xs)) > width * 0.08)
-
-            if stem_std < 18.0 and (ended_early or widened_or_jumped):
-                stem_x = float(np.median(stem_xs))
-                band = ((nonzeroy >= top_y - 25) & (nonzeroy <= top_y + 25)).nonzero()[0]
-                if len(band) > 0:
-                    b_xs = nonzerox[band]
-                    b_ys = nonzeroy[band]
-
-                    # Exclude opposite lane's vertical stem
-                    if other_base_x is not None:
-                        b_mask = np.abs(b_xs - other_base_x) > 35
-                        b_xs = b_xs[b_mask]
-                        b_ys = b_ys[b_mask]
-
-                    if len(b_xs) > 0:
-                        left_ext = stem_x - b_xs.min()
-                        right_ext = b_xs.max() - stem_x
-
-                        if max(left_ext, right_ext) > width * 0.09:
-                            if right_ext >= left_ext:
-                                far_x = float(b_xs.max())
-                                horiz_ys = b_ys[b_xs >= stem_x + 15]
-                            else:
-                                far_x = float(b_xs.min())
-                                horiz_ys = b_ys[b_xs <= stem_x - 15]
-
-                            corner_y = float(np.median(horiz_ys)) if len(horiz_ys) > 0 else float(top_y)
-                            l_corner = np.array([
-                                [stem_x, height - 1],
-                                [stem_x, corner_y],
-                                [far_x, corner_y]
-                            ], dtype=np.int32)
-
-        return all_inds, l_corner
-
-    left_lane_inds, left_l_corner = trace_lane(leftx_base, rightx_base)
-    right_lane_inds, right_l_corner = trace_lane(rightx_base, leftx_base)
-
-    # Sync turn direction if both corners were found
-    if left_l_corner is not None and right_l_corner is not None:
-        left_len = abs(left_l_corner[2, 0] - left_l_corner[1, 0])
-        right_len = abs(right_l_corner[2, 0] - right_l_corner[1, 0])
-        if right_len > left_len:
-            turning_left = right_l_corner[2, 0] < right_l_corner[1, 0]
-            left_l_corner[2, 0] = 0 if turning_left else width - 1
-        else:
-            turning_right = left_l_corner[2, 0] > left_l_corner[1, 0]
-            right_l_corner[2, 0] = width - 1 if turning_right else 0
-
-    warp_overlay = np.zeros_like(img)
-    MAX_STRAIGHT_DEVIATION = 8.0
-
-    def fit_poly_visible(inds):
-        ly, lx = nonzeroy[inds], nonzerox[inds]
-        y_min = max(0, int(ly.min()))
-        y_max = height - 1
-        local_y = np.linspace(y_min, y_max, y_max - y_min + 1)
-
-        fit1 = np.polyfit(ly, lx, 1)
-        fit3 = np.polyfit(ly, lx, 3)
-        line1_x = np.polyval(fit1, local_y)
-        line3_x = np.polyval(fit3, local_y)
-
-        is_lin = np.max(np.abs(line3_x - line1_x)) < MAX_STRAIGHT_DEVIATION
-        fitx = line1_x if is_lin else line3_x
-        return np.transpose(np.vstack([fitx, local_y])).astype(np.int32), fit1, fit3, is_lin
-
-    left_poly_pts = None
-    right_poly_pts = None
-    left_fit_info = None
-    right_fit_info = None
-
-    # 5. Draw Left Lane
-    if len(left_lane_inds) > 60:
-        if left_l_corner is not None:
-            left_poly_pts = left_l_corner
-        else:
-            left_poly_pts, f1, f3, is_lin = fit_poly_visible(left_lane_inds)
-            left_fit_info = (f1, f3, is_lin)
-        cv2.polylines(warp_overlay, [left_poly_pts], isClosed=False, color=(0, 255, 0), thickness=10)
-
-    # 6. Draw Right Lane
-    if len(right_lane_inds) > 60:
-        if right_l_corner is not None:
-            right_poly_pts = right_l_corner
-        else:
-            right_poly_pts, f1, f3, is_lin = fit_poly_visible(right_lane_inds)
-            right_fit_info = (f1, f3, is_lin)
-        cv2.polylines(warp_overlay, [right_poly_pts], isClosed=False, color=(0, 255, 0), thickness=10)
-
-    # 7. Draw Center Lane
-    if left_poly_pts is not None and right_poly_pts is not None:
-        if left_l_corner is not None and right_l_corner is not None:
-            center_pts = ((left_l_corner.astype(np.float32) + right_l_corner.astype(np.float32)) / 2).astype(np.int32)
-        elif left_l_corner is not None or right_l_corner is not None:
-            if left_l_corner is None:
-                turning_left = right_l_corner[2, 0] < right_l_corner[1, 0]
-                est_y = right_l_corner[1, 1] + (110 if turning_left else -110)
-                l_pts = np.array([
-                    [left_poly_pts[-1, 0], height - 1],
-                    [left_poly_pts[-1, 0], est_y],
-                    [right_l_corner[2, 0], est_y]
-                ], dtype=np.int32)
-                r_pts = right_l_corner
-            else:
-                turning_right = left_l_corner[2, 0] > left_l_corner[1, 0]
-                est_y = left_l_corner[1, 1] + (110 if turning_right else -110)
-                r_pts = np.array([
-                    [right_poly_pts[-1, 0], height - 1],
-                    [right_poly_pts[-1, 0], est_y],
-                    [left_l_corner[2, 0], est_y]
-                ], dtype=np.int32)
-                l_pts = left_l_corner
-            center_pts = ((l_pts.astype(np.float32) + r_pts.astype(np.float32)) / 2).astype(np.int32)
-        else:
-            lane_width_bottom = float(right_poly_pts[-1, 0] - left_poly_pts[-1, 0])
-            full_y = np.linspace(0, height - 1, height)
-
-            def eval_extended(pts, fit_info):
-                y_top = int(pts[0, 1])
-                if y_top == 0 or fit_info is None:
-                    return np.interp(full_y, pts[:, 1], pts[:, 0])
-                f1, f3, is_lin = fit_info
-                return np.polyval(f1, full_y) if is_lin else np.polyval(f3, full_y)
-
-            lx_full = eval_extended(left_poly_pts, left_fit_info)
-            rx_full = eval_extended(right_poly_pts, right_fit_info)
-
-            if left_poly_pts[0, 1] < right_poly_pts[0, 1] - 40:
-                center_x = lx_full + (lane_width_bottom / 2.0)
-            elif right_poly_pts[0, 1] < left_poly_pts[0, 1] - 40:
-                center_x = rx_full - (lane_width_bottom / 2.0)
-            else:
-                center_x = (lx_full + rx_full) / 2.0
-
-            center_pts = np.column_stack([center_x, full_y]).astype(np.int32)
-
-        cv2.polylines(warp_overlay, [center_pts], isClosed=False, color=(0, 0, 255), thickness=8)
-
-    # 8. Unwarp overlay back onto camera frame
-    unwarped_overlay = cv2.warpPerspective(warp_overlay, Minv, (width, height))
-    return cv2.addWeighted(img, 1.0, unwarped_overlay, 1.0, 0)
+    # Combine original image with lines
+    result = cv2.addWeighted(img, 1.0, line_img, 1.0, 0)
+    return result
 
 
 # --- CAMERA STREAMING ---
@@ -302,7 +168,6 @@ class VideoCamera:
 
 pi_camera = VideoCamera()
 
-
 def gen_frames(frame_provider):
     while True:
         frame = frame_provider()
@@ -310,12 +175,10 @@ def gen_frames(frame_provider):
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
-
 @app.route('/video_feed_lanes')
 def video_feed_lanes():
     return Response(gen_frames(pi_camera.get_lane_frame),
                     mimetype='multipart/x-mixed-replace; boundary=frame')
-
 
 @app.route('/video_feed_raw')
 def video_feed_raw():
@@ -353,7 +216,8 @@ class Robot:
         print(f"-> Robot Power System: {'ON' if self.powered_on else 'OFF'}")
         return self.powered_on
 
-    def move_forward(self, speed=45):
+    # Speeds lowered to 25 to allow continuous camera processing time
+    def move_forward(self, speed=25):
         print(f"Moving Forward at speed {speed}")
         self.pwm.setDutycycle(self.PWMA, speed + 5)
         self.pwm.setLevel(self.AIN1, 0)
@@ -362,7 +226,7 @@ class Robot:
         self.pwm.setLevel(self.BIN1, 0)
         self.pwm.setLevel(self.BIN2, 1)
 
-    def move_backward(self, speed=45):
+    def move_backward(self, speed=25):
         print(f"Moving Backward at speed {speed}")
         self.pwm.setDutycycle(self.PWMA, speed)
         self.pwm.setLevel(self.AIN1, 1)
@@ -371,7 +235,7 @@ class Robot:
         self.pwm.setLevel(self.BIN1, 1)
         self.pwm.setLevel(self.BIN2, 0)
 
-    def turn(self, direction, speed=45):
+    def turn(self, direction, speed=25):
         if direction == "right":
             print(f"Turning Right at speed {speed}")
             self.pwm.setDutycycle(self.PWMA, speed)
@@ -406,7 +270,8 @@ class Robot:
                 "reason": "Robot system is off. Use 'play' to turn on."
             }, 400
 
-        speed = payload.get("speed", 50)
+        # Slower fallback payload speed
+        speed = payload.get("speed", 25)
 
         if command == "up":
             self.move_forward(speed)
@@ -433,7 +298,6 @@ class Robot:
 
 
 robot = Robot()
-
 
 @app.route("/action/<command>", methods=["POST"])
 def handle_action(command):
