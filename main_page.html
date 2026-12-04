@@ -16,12 +16,12 @@
     <!-- Top-right: Movement controls -->
     <div class="quadrant top-right">
         <div class="controls">
-            <button id="up" class="up" onclick="sendCmd('up')">▲</button>
-            <button id="left" class="left" onclick="sendCmd('left')">◄</button>
-            <button id="play" class="play" onclick="sendCmd('play')">▶</button>
-            <button id="pause" class="stop" onclick="sendCmd('pause')">■</button>
-            <button id="right" class="right" onclick="sendCmd('right')">►</button>
-            <button id="down" class="down" onclick="sendCmd('down')">▼</button>
+            <button type="button" id="up" class="up" data-cmd="up">▲</button>
+            <button type="button" id="left" class="left" data-cmd="left">◄</button>
+            <button type="button" id="play" class="play" onclick="sendCmd('play')">▶</button>
+            <button type="button" id="pause" class="stop" onclick="sendCmd('pause')">■</button>
+            <button type="button" id="right" class="right" data-cmd="right">►</button>
+            <button type="button" id="down" class="down" data-cmd="down">▼</button>
         </div>
     </div>
 
@@ -38,6 +38,7 @@
 
     <script>
         const logBox = document.querySelector(".user-log");
+        let activeMoveCmd = null;
 
         function logMessage(msg) {
             const time = new Date().toLocaleTimeString();
@@ -56,16 +57,60 @@
             }
         }
 
-        document.onkeydown = function(e) {
-            if (e.repeat) return;
-            switch (e.keyCode) {
-                case 37: sendCmd("left"); break;
-                case 38: sendCmd("up"); break;
-                case 39: sendCmd("right"); break;
-                case 40: sendCmd("down"); break;
-                case 32: sendCmd("pause"); break;
-            }
+        function startMove(cmd) {
+            if (activeMoveCmd === cmd) return;
+            activeMoveCmd = cmd;
+            sendCmd(cmd);
+        }
+
+        function stopMove() {
+            if (!activeMoveCmd) return;
+            activeMoveCmd = null;
+            sendCmd("pause");
+        }
+
+        // Hold-to-move for on-screen buttons (works for both mouse and touch)
+        document.querySelectorAll("[data-cmd]").forEach(btn => {
+            const cmd = btn.dataset.cmd;
+
+            btn.addEventListener("pointerdown", e => {
+                e.preventDefault();
+                startMove(cmd);
+            });
+
+            btn.addEventListener("pointerup", stopMove);
+            btn.addEventListener("pointerleave", stopMove);
+            btn.addEventListener("pointercancel", stopMove);
+        });
+
+        // Hold-to-move for keyboard arrow keys
+        const keyMap = {
+            ArrowLeft: "left",
+            ArrowUp: "up",
+            ArrowRight: "right",
+            ArrowDown: "down"
         };
+
+        document.addEventListener("keydown", e => {
+            if (e.repeat) return;
+            if (keyMap[e.key]) {
+                e.preventDefault();
+                startMove(keyMap[e.key]);
+            } else if (e.code === "Space") {
+                e.preventDefault();
+                activeMoveCmd = null;
+                sendCmd("pause");
+            }
+        });
+
+        document.addEventListener("keyup", e => {
+            if (keyMap[e.key] && activeMoveCmd === keyMap[e.key]) {
+                stopMove();
+            }
+        });
+
+        // Safety stop if the browser window loses focus while holding a key/button
+        window.addEventListener("blur", stopMove);
     </script>
 </body>
 </html>
