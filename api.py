@@ -32,7 +32,7 @@ app = Flask(
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
 
 # Stores the Raspberry Pi's IP address on the local network
-PI_IP = "192.168.240.129"
+PI_IP = "192.168.240.133"
 
 # Builds the base URL used to send commands to the Raspberry Pi
 PI_URL = f"http://{PI_IP}:5001/action"
