@@ -1,34 +1,33 @@
 
-"""Robot server + grayscale-only lane detector (no color detection).
+"""Robot server with grayscale-only lane detection (no color detection).
 
-Finds two lane boundaries (straight, curved, S-curved, dashed/broken) and
-generates a continuous center line.
-
-Pipeline
-  1. Grayscale + CLAHE  -> evens out lighting / shadows.
-  2. Local-contrast mask -> |pixel - local background|. Catches tape/lines that
-     are darker OR lighter than the floor, without looking at hue at all.
-     A morphological "open" removes thin features (grout lines, cracks) and
-     a blob-size filter removes specks.
-  3. Bird's-eye warp     -> lanes become ~parallel, curves are easy to fit.
-  4. Find lanes          -> search around last frame's curves when we have
-     them; otherwise histogram peaks + sliding windows. Windows keep going
-     through gaps by following the lane's current direction, so dashed or
-     broken lines stay connected.
-  5. Fit x = f(y)        -> picks degree 1/2/3 automatically (straight / curve /
-     S-curve) using the lowest degree that fits well.
-  6. Sanity + memory     -> rejects crossed / too-narrow / too-wide pairs,
-     smooths the fits over time, and keeps a lane alive for a few frames if it
-     vanishes.
-  7. Center line         -> average of both lanes where both are seen; where
-     only one lane is seen, offset it sideways (along its normal, so curves
-     stay correct) by half the learned lane width.
+How the lane detection works
+  1. Bird's-eye view: the camera image is warped so the floor is seen from
+     above. The warp is calibrated from ONE floor tile (CALIB_TILE below), so
+     straight tape stays straight and every tile is a square.
+  2. Tape mask (brightness only, no color): pixels much darker OR lighter than
+     the floor around them. Thin grout lines and marble texture are removed
+     with a width filter, and wide blobs (chair feet, shadows) are rejected.
+  3. Center line from distances: for every floor point we compute the distance
+     to the nearest tape. The center of a lane corridor is where you are
+     equally far from both tapes (the "ridge" of that distance map). This works
+     for lanes at any angle: straight, curved, S-curves, sideways and around
+     corners, without assuming lanes run bottom-to-top.
+     If only one tape is visible, the center is half a lane width away from it.
+  4. Path tracking: starting at the robot, the center line is followed step by
+     step (it can turn up to MAX_TURN_DEG per step). Gaps in the tape are
+     bridged by continuing straight, and the result is smoothed over time.
+  5. Every detected line is highlighted on the camera image, plus the
+     center line; the two lanes beside the robot are reported in /lane_status.
 
 Endpoints
   /video_feed_raw     camera stream
-  /video_feed_lanes   camera stream with lanes (green) and center line (red)
-  /video_feed_debug   bird's-eye line mask, search windows and fitted lanes
-  /lane_status        JSON: offset, heading_deg, which lanes are tracked
+  /video_feed_lanes   camera stream: every detected line (green) and the
+                      center line of the lane the robot is in (red)
+  /video_feed_debug   bird's-eye view: tape mask, center candidates, path
+  /lane_status        JSON: offset, heading_deg, lane width, fps
+  /trim               GET/POST motor trim (fixes drifting left/right)
+  /calibrate          click the 4 corners of a floor tile to calibrate the camera
   /action/<command>   POST: play, up, down, left, right, pause
 """
 
@@ -41,498 +40,424 @@ from PCA9685 import PCA9685
 
 app = Flask(__name__)
 
+# =============================================================================
+# SETTINGS
+# =============================================================================
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
+CAMERA_FPS = 30
+JPEG_QUALITY = 70
 
-# --- LANE DETECTION (grayscale only, no color) ---
+# Corners of ONE floor tile in the camera image, as fractions of the image
+# width/height, order: top-left, top-right, bottom-right, bottom-left.
+# (Measured from your photo. To re-calibrate: park the robot straight, take a
+# screenshot of /video_feed_raw, and read off the 4 corners of a tile.)
+CALIB_TILE = [(0.251, 0.319), (0.791, 0.319), (0.859, 0.707), (0.164, 0.707)]
+# Easier: open http://<robot>:5001/calibrate and click the 4 corners of a tile.
+# The result is saved to calib.json next to this file and loaded on start.
+import json
+import os
+CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib.json")
+try:
+    with open(CALIB_FILE) as _f:
+        CALIB_TILE = [tuple(p) for p in json.load(_f)["tile"]]
+    print("Loaded camera calibration from", CALIB_FILE)
+except (OSError, ValueError, KeyError):
+    pass
+
+LANE_WIDTH_TILES = 1.0      # distance between the two tapes, in tiles (learned live)
+MIN_CONTRAST = 16           # how different (brightness) tape must be from the floor
+MOTOR_TRIM = {"forward": 0, "backward": 0}   # see /trim and Robot below
+
+
+# =============================================================================
+# LANE DETECTION (grayscale only - no color detection)
+# =============================================================================
 def _odd(n):
     n = int(n)
-    return n if n % 2 == 1 else n + 1
-
-
-class _Track:
-    """Smoothed memory of one lane boundary (in bird's-eye coordinates)."""
-
-    def __init__(self):
-        self.coeffs = None      # cubic coefficients (highest power first)
-        self.y_top = None       # highest (smallest y) point we trust
-        self.y_bot = None       # lowest point we trust (lane may exit the frame)
-        self.missed = 0
-
-    @property
-    def active(self):
-        return self.coeffs is not None
-
-    def x(self, y):
-        return np.polyval(self.coeffs, y)
+    return n if n % 2 else n + 1
 
 
 class LaneDetector:
     def __init__(self,
-                 # Perspective trapezoid in camera image, as fractions of (w, h):
-                 # top-left, top-right, bottom-left, bottom-right.
-                 src=((0.18, 0.63), (0.82, 0.63), (0.0, 1.0), (1.0, 1.0)),
-                 dst_x=(0.20, 0.80),
-                 min_contrast=18,          # min |pixel - background| to count as a line
-                 min_line_width=5,         # px; thinner features (grout, cracks) are removed
-                 min_blob_area_frac=0.0004,
-                 n_windows=12,
-                 margin_frac=0.12,         # half-width of search window / image width
-                 minpix=20,                # pixels needed to trust a window
-                 max_gap_windows=4,        # empty windows to bridge (dashes / breaks)
-                 min_fit_pixels=120,
-                 smoothing=0.45,           # 0 = frozen, 1 = no smoothing
-                 max_missed_frames=8,      # keep a lost lane alive this long
-                 expected_lane_width_frac=0.60,
-                 lookahead_frac=0.60,      # row (in bird's-eye) used for steering
-                 process_width=320,        # detection runs on a copy this wide (speed)
-                 line_end_smoothing=0.15): # how fast the drawn line ends may move
-        self.src_frac = np.float32(src)
-        self.dst_x = dst_x
+                 calib_tile=CALIB_TILE,
+                 bev_size=(320, 384),        # bird's-eye image size (w, h)
+                 tile_px=128,                # one tile in bird's-eye pixels
+                 lane_width_tiles=LANE_WIDTH_TILES,
+                 min_contrast=MIN_CONTRAST,
+                 tape_width_tiles=0.06,      # typical tape width (1 inch on ~16 in tiles)
+                 max_tape_width_tiles=0.20,  # wider blobs are not tape
+                 step_tiles=0.08,            # path step length
+                 max_turn_deg=32,            # max turn of the path per step
+                 max_gap_steps=5,            # steps without evidence we bridge
+                 max_path_tiles=2.8,
+                 smoothing=0.45,             # 1 = no smoothing, lower = steadier
+                 hold_frames=10,             # keep last path this long if lost
+                 show_all_lines=True,      # highlight every detected line
+                 k_low=3.0, k_high=4.0,    # thresholds, in floor-texture units
+                 strong_frac=0.10):
+        self.calib = np.float32(calib_tile)
+        self.bw, self.bh = bev_size
+        self.tile = float(tile_px)
+        self.W = lane_width_tiles * tile_px
+        self.W_min, self.W_max = 0.45 * tile_px, 2.0 * tile_px
         self.min_contrast = min_contrast
-        self.min_line_width = min_line_width
-        self.min_blob_area_frac = min_blob_area_frac
-        self.n_windows = n_windows
-        self.margin_frac = margin_frac
-        self.minpix = minpix
-        self.max_gap_windows = max_gap_windows
-        self.min_fit_pixels = min_fit_pixels
+        self.k_low, self.k_high = k_low, k_high
+        self.strong_frac = strong_frac
+        self.max_half_tape = max_tape_width_tiles * tile_px / 2.0
+        self.tape_px = tape_width_tiles * tile_px
+        self.step = max(3.0, step_tiles * tile_px)
+        self.cos_turn = np.cos(np.radians(max_turn_deg))
+        self.max_turn = np.radians(max_turn_deg)
+        self.max_gap = max_gap_steps
+        self.max_steps = int(max_path_tiles * tile_px / self.step)
         self.alpha = smoothing
-        self.max_missed = max_missed_frames
-        self.expected_lane_width_frac = expected_lane_width_frac
-        self.lookahead_frac = lookahead_frac
-        self.process_width = process_width
-        self.end_alpha = line_end_smoothing
-        # Pixel-count settings above are given for a 640-px-wide image and are
-        # rescaled to the processing size in _ensure_geometry().
-        self._base = dict(min_line_width=min_line_width, minpix=minpix,
-                          min_fit_pixels=min_fit_pixels)
+        self.hold_frames = hold_frames
+        self.show_all_lines = show_all_lines
 
-        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self._size = None
-        self.left = _Track()
-        self.right = _Track()
-        self.lane_width = None
+        self.path = None            # smoothed center path (N x 2, bird's-eye px)
+        self.missed = 0
+        self.disagree = 0
         self.last_info = {}
         self.last_debug = None
         self.want_debug = False
 
-    # ------------------------------------------------------------------ setup
-    def reset(self):
-        self.left, self.right = _Track(), _Track()
-        self.lane_width = None
-
-    def _ensure_geometry(self, w, h):
+    # ------------------------------------------------------------- geometry
+    def _geometry(self, w, h):
         if self._size == (w, h):
             return
         self._size = (w, h)
-        sc = w / 640.0
-        self.min_line_width = max(1, int(np.ceil(self._base["min_line_width"] * sc)))
-        self.minpix = max(4, int(self._base["minpix"] * sc * sc))
-        self.min_fit_pixels = max(20, int(self._base["min_fit_pixels"] * sc * sc))
-        src = self.src_frac * np.float32([w - 1, h - 1])
-        x0, x1 = self.dst_x
-        dst = np.float32([[w * x0, 0], [w * x1, 0], [w * x0, h - 1], [w * x1, h - 1]])
-        self.M = cv2.getPerspectiveTransform(src, dst)
-        self.Minv = cv2.getPerspectiveTransform(dst, src)
-        self.reset()
-        self.lane_width = w * self.expected_lane_width_frac
+        src = self.calib * np.float32([w, h])
+        t = self.tile
+        dst = np.float32([[0, 0], [t, 0], [t, t], [0, t]])
+        M0 = cv2.getPerspectiveTransform(src, dst)
+        # Shift so the bottom-center of the camera lands at bottom-center of
+        # the bird's-eye image (that point is the robot).
+        bc = cv2.perspectiveTransform(np.float32([[[w / 2.0, h - 1.0]]]), M0)[0, 0]
+        T = np.array([[1, 0, self.bw / 2.0 - bc[0]],
+                      [0, 1, self.bh - 2.0 - bc[1]],
+                      [0, 0, 1]], dtype=np.float64)
+        self.M = T @ M0
+        self.Minv = np.linalg.inv(self.M)
+        self.robot = np.array([self.bw / 2.0, self.bh - 2.0])
 
-    # ------------------------------------------------------- 1-2. binary mask
-    def make_binary(self, frame):
-        """Line mask from brightness contrast only (no hue / color thresholds)."""
-        h, w = frame.shape[:2]
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-        gray = self._clahe.apply(gray)
-        gray = cv2.GaussianBlur(gray, (5, 5) if w >= 480 else (3, 3), 0)
+        # Part of the bird's-eye view the camera actually sees.
+        ones = np.full((h, w), 255, np.uint8)
+        valid = cv2.warpPerspective(ones, self.M, (self.bw, self.bh),
+                                    flags=cv2.INTER_NEAREST, borderValue=0)
+        self.valid = cv2.erode(valid, np.ones((5, 5), np.uint8)) > 0
+        self.valid_inner = cv2.erode(valid, np.ones((9, 9), np.uint8)) > 0
 
-        # Local background = big box blur. Lines stand out from it whether they
-        # are darker or lighter than the floor.
-        k = _odd(max(31, w // 8))
-        background = cv2.blur(gray, (k, k))
-        diff = cv2.absdiff(gray, background)
+        h_ = _odd(self.tile * 0.165)                     # wider than tape, narrower than marble
+        self.hat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_, h_))
+        t = max(3, int(round(self.tape_px * 0.65)) | 1)  # < tape width, > grout width
+        self.thin_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (t, t))
+        self.valid_sample = self.valid.copy()
+        self.valid_sample[:, ::2] = False             # half the pixels: faster stats
+        self.close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.min_area = 0.5 * self.tile
+        self.path = None
 
-        otsu, _ = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        thr = max(self.min_contrast, otsu)
-        _, mask = cv2.threshold(diff, thr, 255, cv2.THRESH_BINARY)
+    # ------------------------------------------------------------- tape mask
+    def tape_mask(self, bev):
+        # 1) Erase everything narrower than tape (grout lines, fine marble
+        #    grain): closing removes thin dark lines, opening thin light ones.
+        pre = cv2.morphologyEx(bev, cv2.MORPH_CLOSE, self.thin_kernel)
+        pre = cv2.morphologyEx(pre, cv2.MORPH_OPEN, self.thin_kernel)
+        g = cv2.GaussianBlur(pre, (3, 3), 0)
+        # 2) Top-hat filters keep features narrower than the kernel that are
+        #    darker (black-hat) or lighter (white-hat) than their surroundings:
+        #    tape of any color, but not wide marble patches or lighting changes.
+        dark = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, self.hat_kernel)
+        light = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, self.hat_kernel)
+        diff = cv2.max(dark, light).astype(np.float32)
+        diff[~self.valid] = 0
 
-        # Fill small holes inside the tape, then drop features thinner than a line.
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-        if self.min_line_width > 1:
-            kern = np.ones((self.min_line_width, self.min_line_width), np.uint8)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kern)
+        # Thresholds adapt to how textured the floor is right now.
+        vals = diff[self.valid_sample]
+        med = float(np.median(vals))
+        mad = float(np.median(np.abs(vals - med))) + 1.0
+        low = max(self.min_contrast, med + self.k_low * mad)
+        high = max(low + 6, med + self.k_high * mad)
 
-        # Drop small specks.
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        min_area = self.min_blob_area_frac * w * h
-        keep = np.zeros(n, dtype=bool)
-        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
-        return np.where(keep[labels], 255, 0).astype(np.uint8)
+        # Hysteresis: weak pixels only count when connected to strong ones.
+        weak = np.where(diff > low, 255, 0).astype(np.uint8)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(weak, connectivity=8)
+        if n <= 1:
+            return weak
+        strong = (diff > high) & (weak > 0)
+        n_strong = np.bincount(labels[strong], minlength=n)
+        inside = cv2.distanceTransform(weak, cv2.DIST_L2, 3)
+        thick = np.zeros(n, np.float32)
+        ys, xs = np.nonzero(weak)
+        np.maximum.at(thick, labels[ys, xs], inside[ys, xs])
+        area = stats[:, cv2.CC_STAT_AREA]
+        diag = np.hypot(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT])
+        keep = ((area >= self.min_area) &
+                (n_strong >= self.strong_frac * area) &      # enough strong evidence
+                (thick <= self.max_half_tape + 1.5) &        # not a fat blob
+                (diag >= 0.35 * self.tile) &                 # line-like length
+                (area <= diag * self.max_half_tape * 2.6))   # thin for its length
+        keep[0] = False
+        mask = np.where(keep[labels], 255, 0).astype(np.uint8)
+        return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.close_kernel)
 
-    # ------------------------------------------------------- 4. find pixels
-    def _find_bases(self, warped):
-        h, w = warped.shape
-        hist = np.count_nonzero(warped[h // 2:, :], axis=0).astype(float)
-        k = max(5, w // 40)
-        hist = np.convolve(hist, np.ones(k) / k, mode="same")
-        if hist.max() < 3:
-            return None, None
+    # ------------------------------------------------------------- center path
+    def _window(self, cmap, c, r):
+        x0, x1 = int(max(0, c[0] - r)), int(min(self.bw, c[0] + r + 1))
+        y0, y1 = int(max(0, c[1] - r)), int(min(self.bh, c[1] + r + 1))
+        if x0 >= x1 or y0 >= y1:
+            return np.empty((0, 2))
+        ys, xs = np.nonzero(cmap[y0:y1, x0:x1])
+        return np.column_stack([xs + x0, ys + y0]).astype(np.float64)
 
-        floor = max(3.0, 0.2 * hist.max())
-        p1 = int(np.argmax(hist))
-        second = hist.copy()
-        excl = int(w * 0.22)
-        second[max(0, p1 - excl):min(w, p1 + excl)] = 0
-        if second.max() >= floor:
-            p2 = int(np.argmax(second))
-            return min(p1, p2), max(p1, p2)
-        return (p1, None) if p1 < w / 2 else (None, p1)
+    def _find_start(self, ridge, iso):
+        guesses = []
+        if self.path is not None:
+            guesses.append(self.path[0])
+        guesses.append(self.robot)
+        for cmap in (ridge, iso):
+            for gpt in guesses:
+                pts = self._window(cmap, gpt, 0.75 * self.W)
+                pts = pts[pts[:, 1] > self.bh * 0.35] if len(pts) else pts
+                if len(pts):
+                    d = np.hypot(*(pts - gpt).T)
+                    return pts[np.argmin(d)]
+        return None
 
-    def _sliding_window(self, base_x, nzx, nzy, w, h, windows=None):
-        if base_x is None:
-            return np.array([], dtype=int)
-        wh = h // self.n_windows
-        margin = int(w * self.margin_frac)
-        cur, dx, empty = float(base_x), 0.0, 0
-        found, have_hit = [], False
-
-        for win in range(self.n_windows):
-            y_lo, y_hi = h - (win + 1) * wh, h - win * wh
-            good = ((nzy >= y_lo) & (nzy < y_hi) &
-                    (nzx >= cur - margin) & (nzx < cur + margin)).nonzero()[0]
-            if windows is not None:
-                windows.append((int(cur - margin), y_lo, int(cur + margin), y_hi))
-
-            if len(good) >= self.minpix:
-                new = float(np.median(nzx[good]))
-                if have_hit:
-                    dx = 0.5 * dx + 0.5 * (new - cur)   # lane direction (momentum)
-                cur, empty, have_hit = new, 0, True
-                found.append(good)
-            else:
-                # Gap: keep following the lane's direction so we re-acquire it.
-                empty += 1
-                if empty > self.max_gap_windows:
-                    break
-                cur += dx
-            if cur < -margin or cur > w + margin:
-                break   # lane left the image (sharp turn)
-        return np.concatenate(found) if found else np.array([], dtype=int)
-
-    def _around_prior(self, track, nzx, nzy, w, h):
-        margin = w * self.margin_frac
-        y_min = max(0, track.y_top - 2 * h // self.n_windows)
-        sel = nzy >= y_min
-        px = track.x(nzy)
-        return (sel & (np.abs(nzx - px) < margin)).nonzero()[0]
-
-    # ------------------------------------------------------- 5. polynomial fit
-    def _fit(self, xs, ys, h):
-        if len(xs) < self.min_fit_pixels:
-            return None
-        if len(xs) > 2000:                       # plenty for a fit; keeps it fast
-            pick = np.linspace(0, len(xs) - 1, 2000).astype(int)
-            xs, ys = xs[pick], ys[pick]
-        span = ys.max() - ys.min()
-        if span < h * 0.12:
-            return None
-        max_deg = 1 if span < h * 0.25 else (2 if span < h * 0.55 else 3)
-
-        fits = []
-        for d in range(1, max_deg + 1):
-            c = np.polyfit(ys, xs, d)
-            rms = float(np.sqrt(np.mean((np.polyval(c, ys) - xs) ** 2)))
-            fits.append((c, rms))
-        best = min(r for _, r in fits)
-        for c, r in fits:                       # lowest degree that is good enough
-            if r <= best + 1.5:
-                coeffs = np.concatenate([np.zeros(4 - len(c)), c])
-                return {"coeffs": coeffs, "y_top": float(ys.min()),
-                        "y_bot": float(ys.max()), "n": len(xs)}
-
-    # ------------------------------------------------------- 6. checks + memory
-    @staticmethod
-    def _perp_widths(lc, rc, ys):
-        """Lane width measured perpendicular to the lanes (correct on curves)."""
-        dx = np.polyval(rc, ys) - np.polyval(lc, ys)
-        slope = (np.polyval(np.polyder(lc), ys) + np.polyval(np.polyder(rc), ys)) / 2
-        return dx / np.sqrt(1 + slope ** 2)
-
-    def _overlap(self, a, b):
-        y0, y1 = max(a["y_top"], b["y_top"]), min(a["y_bot"], b["y_bot"])
-        return (y0, y1) if y1 - y0 > 10 else None
-
-    def _pair_ok(self, L, R, h):
-        ov = self._overlap(L, R)
-        if ov is None:
-            # Never seen at the same height: just require right to be right of left.
-            y = (L["y_bot"] + R["y_bot"]) / 2
-            return np.polyval(R["coeffs"], y) - np.polyval(L["coeffs"], y) > 0.45 * self.lane_width
-        ys = np.linspace(ov[0], ov[1], 20)
-        widths = self._perp_widths(L["coeffs"], R["coeffs"], ys)
-        exp = self.lane_width
-        return (widths.min() > 0.45 * exp and widths.max() < 1.6 * exp and
-                widths.max() - widths.min() < 0.5 * exp)
-
-    def _consistent(self, det, track, w, h):
-        if det is None or not track.active:
-            return det is not None
-        y0, y1 = max(det["y_top"], track.y_top), min(det["y_bot"], track.y_bot)
-        if y1 - y0 < 10:
-            y0, y1 = det["y_top"], det["y_bot"]
-        ys = np.linspace(y0, y1, 15)
-        dev = np.abs(np.polyval(det["coeffs"], ys) - track.x(ys))
-        return float(np.mean(dev)) < 0.2 * w
-
-    def _update(self, track, det):
-        if det is None:
-            track.missed += 1
-            if track.missed > self.max_missed:
-                track.coeffs = None
-            return
-        a = self.alpha
-        if track.active:
-            track.coeffs = (1 - a) * track.coeffs + a * det["coeffs"]
-            e = self.end_alpha
-            track.y_top = (1 - e) * track.y_top + e * det["y_top"]
-            track.y_bot = (1 - e) * track.y_bot + e * det["y_bot"]
-        else:
-            track.coeffs = det["coeffs"].copy()
-            track.y_top, track.y_bot = det["y_top"], det["y_bot"]
-        track.missed = 0
-
-    # ------------------------------------------------------- 7. center line
-    @staticmethod
-    def _offset_curve(track, ys, dist):
-        """Shift a curve sideways along its normal (positive = to the right)."""
-        xs = track.x(ys)
-        slope = np.polyval(np.polyder(track.coeffs), ys)       # dx/dy
-        norm = np.sqrt(1 + slope ** 2)
-        cx = xs + dist / norm
-        cy = ys - dist * slope / norm
-        order = np.argsort(cy)
-        valid = (ys >= cy.min()) & (ys <= cy.max())
-        return np.interp(ys, cy[order], cx[order]), valid
-
-    def _center(self, h):
-        tracks = [t for t in (self.left, self.right) if t.active]
-        if not tracks:
-            return None, None
-        y_top = int(max(0, min(t.y_top for t in tracks)))
-        ys = np.arange(y_top, h, dtype=float)
-        half = self.lane_width / 2.0
-
-        # Each visible lane proposes a center (itself shifted half a lane width
-        # along its normal). Proposals are blended with weights that fade out
-        # near the ends of where each lane was actually seen, so there is no
-        # jump when one lane leaves the frame or has a break.
-        fade = max(20.0, h * 0.08)
-        num = np.zeros_like(ys)
-        den = np.zeros_like(ys)
-        cov = []
-        for track, sign in ((self.left, +1), (self.right, -1)):
-            if not track.active:
+    def _march_best(self, ridge, iso, start):
+        """Try a few starting directions, keep the longest well-supported path."""
+        heads = []
+        if self.path is not None and len(self.path) > 2:
+            h = self.path[min(2, len(self.path) - 1)] - self.path[0]
+            if np.hypot(*h) > 1e-3:
+                heads.append(h / np.hypot(*h))
+        for deg in (0, -50, 50):
+            a = np.radians(deg)
+            heads.append(np.array([np.sin(a), -np.cos(a)]))
+        best, best_score = None, 0
+        for k, h in enumerate(heads):
+            p = self._march(ridge, iso, start, h)
+            if p is None:
                 continue
-            prop, valid = self._offset_curve(track, ys, sign * half)
-            bot = h + fade if track.y_bot > h * 0.75 else track.y_bot
-            wgt = (np.clip((ys - track.y_top) / fade + 1, 0, 1) *
-                   np.clip((bot - ys) / fade + 1, 0, 1) * valid)
-            wgt = wgt * (1.0 / (1 + track.missed))   # trust fresh lanes more
-            num += wgt * np.nan_to_num(prop)
-            den += wgt
-            cov.append(wgt)
-        cx = np.where(den > 1e-6, num / np.maximum(den, 1e-6), np.nan)
-        if len(cov) == 2:
-            # Where both lanes are seen, the plain midpoint is the most robust
-            # center (no dependence on the learned width or on curvature).
-            wb = np.minimum(cov[0], cov[1])
-            mid = (self.left.x(ys) + self.right.x(ys)) / 2.0
-            cx = np.where(np.isnan(cx), mid, (1 - wb) * cx + wb * mid)
-            cx = np.where(den > 1e-6, cx, np.nan)
-        ok = ~np.isnan(cx)
-        if ok.sum() < 5:
-            return None, None
-        # Fill any interior gap and keep one continuous line.
-        idx = np.arange(len(ys))
-        lo, hi = idx[ok][0], idx[ok][-1]
-        ys, cx = ys[lo:hi + 1], np.interp(ys[lo:hi + 1], ys[ok], cx[ok])
-        # If the lanes reach the bottom but the center stops a few px short,
-        # extend it straight down so it always starts at the robot.
-        if h - 1 - ys[-1] < h * 0.1 and len(ys) > 10:
-            ext = np.arange(ys[-1] + 1, h, dtype=float)
-            slope = (cx[-1] - cx[-10]) / (ys[-1] - ys[-10])
-            ys = np.concatenate([ys, ext])
-            cx = np.concatenate([cx, cx[-1] + slope * (ext - ys[-len(ext) - 1])])
-        # Light smoothing so switching between sources does not leave a step.
-        if len(cx) > 15:
-            k = 15
-            pad = np.pad(cx, k // 2, mode="edge")
-            cx = np.convolve(pad, np.ones(k) / k, mode="valid")
-        return cx, ys
+            score = len(p) * (1.3 if k == 0 and len(heads) == 4 else 1.0)
+            if score > best_score:
+                best, best_score = p, score
+        return best
 
-    # ------------------------------------------------------- main entry point
-    def process(self, frame, draw=True):
-        """Return (annotated_frame, info_dict).
+    def _march(self, ridge, iso, start, h):
 
-        Detection runs on a downscaled copy (process_width) for speed; the
-        lines are drawn on the full-resolution frame.
-        """
-        full_h, full_w = frame.shape[:2]
-        if self.process_width and full_w > self.process_width:
-            sc = self.process_width / float(full_w)
-            small = cv2.resize(frame, (self.process_width, int(round(full_h * sc))),
-                               interpolation=cv2.INTER_AREA)
-        else:
-            small = frame
-        h, w = small.shape[:2]
-        self._ensure_geometry(w, h)
-
-        binary = self.make_binary(small)
-        warped = cv2.warpPerspective(binary, self.M, (w, h), flags=cv2.INTER_NEAREST)
-        nzy, nzx = warped.nonzero()
-
-        # Find candidate pixels for each side.
-        windows = []
-        bases = None
-        dets = {}
-        for name, track in (("left", self.left), ("right", self.right)):
-            inds = np.array([], dtype=int)
-            if track.active:
-                inds = self._around_prior(track, nzx, nzy, w, h)
-            if len(inds) < self.min_fit_pixels:
-                if bases is None:
-                    bases = self._find_bases(warped)
-                    if self.left.active and self.right.active:
-                        bases = (int(self.left.x(h - 1)), int(self.right.x(h - 1)))
-                    elif self.left.active and bases[1] is None and bases[0] is not None:
-                        # one peak only - decide which side it belongs to
-                        lx = self.left.x(h - 1)
-                        if abs(bases[0] - lx) > 0.5 * self.lane_width:
-                            bases = (None, bases[0])
-                base = bases[0] if name == "left" else bases[1]
-                inds = self._sliding_window(base, nzx, nzy, w, h, windows)
-            dets[name] = self._fit(nzx[inds], nzy[inds], h) if len(inds) else None
-
-        L, R = dets["left"], dets["right"]
-        if not self._consistent(L, self.left, w, h):
-            L = None
-        if not self._consistent(R, self.right, w, h):
-            R = None
-
-        if L is not None and R is not None and not self._pair_ok(L, R, h):
-            # Keep the better-supported side, drop the other.
-            if L["n"] >= R["n"]:
-                R = None
+        pts, real = [start.copy()], [True]
+        p, gap = start.copy(), 0
+        R = self.step
+        for _ in range(self.max_steps):
+            target = p + R * h
+            if not (0 <= target[0] < self.bw and 0 <= target[1] < self.bh) or \
+                    not self.valid[int(target[1]), int(target[0])]:
+                break
+            found = None
+            for cmap in (ridge, iso):
+                c = self._window(cmap, target, 0.8 * R)
+                if len(c) >= 2:
+                    fwd = (c - p) @ h
+                    c = c[fwd > 0.3 * R]
+                    if len(c) >= 2:
+                        found = c.mean(axis=0)
+                        break
+            if found is not None:
+                d = found - p
+                n = np.hypot(*d)
+                if n > 1e-3:
+                    d /= n
+                    # limit how sharply the path may turn in one step
+                    ang = np.arctan2(h[0] * d[1] - h[1] * d[0], h @ d)
+                    ang = np.clip(ang, -self.max_turn, self.max_turn)
+                    c_, s_ = np.cos(ang), np.sin(ang)
+                    h = np.array([h[0] * c_ - h[1] * s_, h[0] * s_ + h[1] * c_])
+                gap = 0
             else:
-                L = None
+                gap += 1
+                if gap > self.max_gap:
+                    break
+            p = p + R * h
+            pts.append(p.copy())
+            real.append(found is not None)
+        # drop the extrapolated tail beyond the last real evidence
+        last = max(i for i, r in enumerate(real) if r)
+        pts = np.array(pts[:last + 1])
+        return pts if len(pts) >= 3 else None
 
-        if L is not None and R is not None and self._overlap(L, R):
-            ov = self._overlap(L, R)
-            ys = np.linspace(ov[0], ov[1], 20)
-            width = float(np.median(self._perp_widths(L["coeffs"], R["coeffs"], ys)))
-            self.lane_width = 0.85 * self.lane_width + 0.15 * width
+    def _resample(self, pts, spacing):
+        seg = np.hypot(*np.diff(pts, axis=0).T)
+        s = np.concatenate([[0], np.cumsum(seg)])
+        if s[-1] < spacing:
+            return pts
+        t = np.arange(0, s[-1] + 1e-6, spacing)
+        return np.column_stack([np.interp(t, s, pts[:, 0]), np.interp(t, s, pts[:, 1])])
 
-        self._update(self.left, L)
-        self._update(self.right, R)
+    def _smooth_in_time(self, new):
+        """Blend with the previous path; ignore one-frame outliers."""
+        sp = self.step
+        new = self._resample(new, sp)
+        if self.path is None:
+            self.path = new
+            return
+        old = self.path
+        n = min(len(old), len(new))
+        dev = float(np.mean(np.hypot(*(old[:n] - new[:n]).T)))
+        if dev > 0.3 * self.W:
+            self.disagree += 1
+            if self.disagree < 3:          # probably a glitch - keep old path
+                return
+            self.path, self.disagree = new, 0
+            return
+        self.disagree = 0
+        a = self.alpha
+        blended = (1 - a) * old[:n] + a * new[:n]
+        target_len = int(round((1 - a) * len(old) + a * len(new)))
+        if len(new) > n:
+            tail = new[n:]
+        else:
+            tail = old[n:] + (blended[-1] - old[n - 1]) if len(old) > n else old[n:]
+        path = np.vstack([blended, tail])[:max(3, target_len)]
+        self.path = path
 
-        # If the two remembered tracks ever cross, drop the stale one.
-        if self.left.active and self.right.active:
-            if self.right.x(h - 1) - self.left.x(h - 1) < 0.3 * self.lane_width:
-                stale = self.left if self.left.missed >= self.right.missed else self.right
-                stale.coeffs = None
+    # ------------------------------------------------------------- lanes
+    def _lanes(self, mask, path):
+        """Look left/right from each center point for the nearest tape."""
+        tang = np.gradient(path, axis=0)
+        tang /= np.maximum(np.hypot(*tang.T), 1e-6)[:, None]
+        left_n = np.column_stack([tang[:, 1], -tang[:, 0]])
+        dists = np.arange(2.0, 0.95 * self.W, 1.0)
+        out = []
+        for sign in (+1, -1):
+            nrm = sign * left_n
+            q = path[:, None, :] + dists[None, :, None] * nrm[:, None, :]
+            xi = np.clip(q[..., 0].astype(int), 0, self.bw - 1)
+            yi = np.clip(q[..., 1].astype(int), 0, self.bh - 1)
+            hit = mask[yi, xi] > 0
+            any_hit = hit.any(axis=1)
+            d = np.where(any_hit, dists[np.argmax(hit, axis=1)] + 2.0, np.nan)
+            if np.isfinite(d).sum() >= 3:
+                med = np.nanmedian(d)
+                d = np.where(np.abs(d - med) > 0.25 * self.W, np.nan, d)
+            fill = np.nanmedian(d) if np.isfinite(d).any() else self.W / 2
+            d = np.where(np.isfinite(d), d, fill)
+            if len(d) >= 5:
+                d = np.convolve(np.pad(d, 2, mode="edge"), np.ones(5) / 5, mode="valid")
+            out.append((path + d[:, None] * nrm, int(any_hit.sum())))
+        return out   # [(left_points, hits), (right_points, hits)]
 
-        center_x, center_y = self._center(h)
+    # ------------------------------------------------------------- main
+    def process(self, frame):
+        h, w = frame.shape[:2]
+        self._geometry(w, h)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        fill = int(np.median(gray[::8, ::8]))
+        bev = cv2.warpPerspective(gray, self.M, (self.bw, self.bh), flags=cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_CONSTANT, borderValue=fill)
+        mask = self.tape_mask(bev)
 
-        # Steering numbers (bird's-eye space).
-        info = {
-            "left_detected": L is not None, "right_detected": R is not None,
-            "left_tracked": self.left.active, "right_tracked": self.right.active,
-            "center_found": center_x is not None,
-            "offset": None, "heading_deg": None,
-            "lane_width_px": round(float(self.lane_width), 1),
-        }
-        if center_x is not None:
-            y_look = h * self.lookahead_frac
-            cx_look = float(np.interp(y_look, center_y, center_x))
-            # + means the lane center is to the right of the robot -> steer right
-            info["offset"] = round((cx_look - w / 2.0) / (self.lane_width / 2.0), 3)
-            dy = (h - 1) - max(center_y[0], y_look)
-            if dy > 1:
-                dx = center_x[-1] - np.interp(h - 1 - dy, center_y, center_x)
-                info["heading_deg"] = round(float(np.degrees(np.arctan2(-dx, dy))), 1)
+        found_path = None
+        ridge = iso = None
+        if mask.any():
+            dist = cv2.distanceTransform(cv2.bitwise_not(mask), cv2.DIST_L2, 3)
+            ridge = ((dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8)) - 0.5) &
+                     (dist > 0.25 * self.W) & (dist < 0.75 * self.W) & self.valid_inner)
+            iso = (np.abs(dist - self.W / 2.0) < 1.0) & self.valid_inner
+            start = self._find_start(ridge, iso)
+            if start is not None:
+                found_path = self._march_best(ridge, iso, start)
+            if found_path is not None:
+                # learn the real lane width from ridge points on the path
+                xi = np.clip(found_path[:, 0].astype(int), 0, self.bw - 1)
+                yi = np.clip(found_path[:, 1].astype(int), 0, self.bh - 1)
+                on = ridge[yi, xi] | ridge[np.clip(yi + 1, 0, self.bh - 1), xi]
+                if on.sum() >= 3:
+                    wm = 2.0 * float(np.median(dist[yi[on], xi[on]]))
+                    self.W = float(np.clip(0.9 * self.W + 0.1 * wm, self.W_min, self.W_max))
+
+        if found_path is not None:
+            self._smooth_in_time(found_path)
+            self.missed = 0
+        else:
+            self.missed += 1
+            if self.missed > self.hold_frames:
+                self.path = None
+
+        info = {"center_found": self.path is not None, "tracking": found_path is not None,
+                "offset": None, "heading_deg": None, "left_lane": False, "right_lane": False,
+                "lane_width_tiles": round(self.W / self.tile, 2)}
+        lanes = None
+        if self.path is not None and len(self.path) >= 3:
+            lanes = self._lanes(mask, self.path)
+            info["left_lane"] = lanes[0][1] >= 3
+            info["right_lane"] = lanes[1][1] >= 3
+            # Steering numbers in the robot's frame (robot at bottom-center, facing up).
+            look = min(len(self.path) - 1, int(0.5 * self.tile / self.step))
+            info["offset"] = round(float((self.path[look, 0] - self.robot[0]) / (self.W / 2)), 3)
+            d = self.path[min(3, len(self.path) - 1)] - self.path[0]
+            info["heading_deg"] = round(float(np.degrees(np.arctan2(d[0], -d[1]))), 1)
         self.last_info = info
 
-        if not draw:
-            return frame, info
-        out = self._draw(frame, warped, center_x, center_y, windows, info)
+        out = self._draw(frame, mask, lanes, info)
+        if self.want_debug:
+            self._draw_debug(bev, mask, ridge, iso, lanes)
         return out, info
 
-    # ------------------------------------------------------- drawing
-    def _to_camera(self, xs, ys, sx, sy):
-        """Bird's-eye points -> full-resolution camera pixel coordinates."""
-        pts = np.column_stack([xs, ys]).astype(np.float32).reshape(-1, 1, 2)
-        cam = cv2.perspectiveTransform(pts, self.Minv).reshape(-1, 2)
-        cam[:, 0] *= sx
-        cam[:, 1] *= sy
-        return np.round(cam).astype(np.int32)
+    # ------------------------------------------------------------- drawing
+    def _to_cam(self, pts):
+        pts = np.asarray(pts, np.float32).reshape(-1, 1, 2)
+        return cv2.perspectiveTransform(pts, self.Minv).reshape(-1, 2).round().astype(np.int32)
 
-    def _draw(self, frame, warped, center_x, center_y, windows, info):
-        h, w = warped.shape[:2]
+    def _draw(self, frame, mask, lanes, info):
         out = frame.copy() if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-        sx, sy = out.shape[1] / float(w), out.shape[0] / float(h)
-        thick = max(2, int(round(out.shape[1] / 160)))
+        h, w = out.shape[:2]
+        thick = max(2, w // 160)
+        if self.show_all_lines and mask.any():
+            # Every detected line, drawn exactly where it is on the floor.
+            cam_mask = cv2.warpPerspective(mask, self.Minv, (w, h), flags=cv2.INTER_NEAREST)
+            sel = cam_mask > 0
+            out[sel] = (0.35 * out[sel] + 0.65 * np.array([0, 255, 0])).astype(np.uint8)
+        if lanes is not None:
+            cv2.polylines(out, [self._to_cam(self.path)], False, (0, 0, 255), thick + 1, cv2.LINE_AA)
 
-        bev_lines = []
-        for track in (self.left, self.right):
-            if not track.active:
-                continue
-            bot = h if track.y_bot > h * 0.75 else track.y_bot
-            ys = np.linspace(max(0.0, track.y_top), bot - 1, 40)
-            xs = track.x(ys)
-            bev_lines.append((xs, ys, (0, 255, 0)))
-        if center_x is not None:
-            step = max(1, len(center_y) // 40)
-            bev_lines.append((center_x[::step], center_y[::step], (0, 0, 255)))
-
-        for xs, ys, color in bev_lines:
-            pts = self._to_camera(xs, ys, sx, sy)
-            cv2.polylines(out, [pts], False, color, thick, cv2.LINE_AA)
-
-        txt = "L:%s R:%s" % ("Y" if info["left_tracked"] else "-",
-                             "Y" if info["right_tracked"] else "-")
+        txt = "lanes L:%s R:%s" % ("Y" if info["left_lane"] else "-",
+                                   "Y" if info["right_lane"] else "-")
         if info["offset"] is not None:
-            txt += "  offset %+.2f  heading %+.1f deg" % (info["offset"], info["heading_deg"] or 0.0)
-        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-        cv2.rectangle(out, (6, 8), (14 + tw, 16 + th), (0, 0, 0), -1)
-        cv2.putText(out, txt, (10, 12 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+            txt += "  offset %+.2f  heading %+.0f deg" % (info["offset"], info["heading_deg"])
+        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        cv2.rectangle(out, (6, 6), (14 + tw, 14 + th), (0, 0, 0), -1)
+        cv2.putText(out, txt, (10, 10 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     (255, 255, 255), 1, cv2.LINE_AA)
-
-        # Debug view (small, bird's-eye): line mask + search windows + fits.
-        if self.want_debug:
-            dbg = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)
-            for x0, y0, x1, y1 in windows:
-                cv2.rectangle(dbg, (x0, y0), (x1, y1), (255, 200, 0), 1)
-            for xs, ys, color in bev_lines:
-                pts = np.column_stack([xs, ys]).astype(np.int32)
-                cv2.polylines(dbg, [pts], False, color, 2)
-            self.last_debug = dbg
         return out
 
+    def _draw_debug(self, bev, mask, ridge, iso, lanes):
+        dbg = cv2.cvtColor(bev, cv2.COLOR_GRAY2BGR) // 2
+        dbg[~self.valid] = (40, 0, 40)
+        dbg[mask > 0] = (255, 255, 255)
+        if iso is not None:
+            dbg[iso] = (120, 120, 0)
+        if ridge is not None:
+            dbg[ridge] = (255, 150, 0)
+        if lanes is not None:
+            for pts, _ in lanes:
+                cv2.polylines(dbg, [pts.astype(np.int32)], False, (0, 255, 0), 2)
+            cv2.polylines(dbg, [self.path.astype(np.int32)], False, (0, 0, 255), 2)
+        cv2.circle(dbg, tuple(self.robot.astype(int)), 5, (0, 0, 255), -1)
+        self.last_debug = dbg
 
-# Grayscale-only lane detector (no color detection). Tune values here if
-# needed; open /video_feed_debug to see what the detector "sees".
-lane_detector = LaneDetector(
-    min_contrast=18,        # raise if the floor texture is picked up as lines
-    min_line_width=5,       # raise if grout lines show up in the debug view
-    max_gap_windows=4,      # how big a break in a line to bridge
-    smoothing=0.35,         # lower = steadier lines, higher = reacts faster
-    max_missed_frames=12,   # frames a lost lane is remembered
-    process_width=320,      # lower (e.g. 256) = faster, higher = more detail
-)
+    def reset(self):
+        self.path = None
+        self.missed = 0
 
-CAMERA_WIDTH = 640
-CAMERA_HEIGHT = 480
-CAMERA_FPS = 30
-JPEG_QUALITY = 70           # lower = smaller/faster stream
+    def set_calibration(self, tile_pts):
+        self.calib = np.float32(tile_pts)
+        self._size = None            # rebuild the bird's-eye geometry next frame
 
+
+lane_detector = LaneDetector()
 
 # --- CAMERA + DETECTION PIPELINE ---
 class FrameChannel:
@@ -655,6 +580,10 @@ class VideoCamera:
             if self.detector.want_debug and self.detector.last_debug is not None:
                 self.debug.publish(_encode(self.detector.last_debug))
 
+    def latest_frame(self):
+        with self._new_frame:
+            return None if self._frame is None else self._frame.copy()
+
     def lane_info(self):
         with self.info_lock:
             return dict(self.info)
@@ -692,8 +621,69 @@ def lane_status():
     return jsonify(pi_camera.lane_info())
 
 
-# --- ROBOT CONTROL ---
+CALIBRATE_PAGE = """<!doctype html><html><head><title>Calibrate camera</title>
+<style>body{font-family:sans-serif;margin:16px}#w{position:relative;display:inline-block}
+img{max-width:95vw;cursor:crosshair;display:block}.d{position:absolute;width:12px;height:12px;
+margin:-6px;border-radius:6px;background:#f0f;border:2px solid #fff}</style></head><body>
+<h3>Camera calibration</h3>
+<p>Park the robot on the floor. Click the 4 corners of ONE floor tile, in this order:
+<b>top-left, top-right, bottom-right, bottom-left</b> (a tile near the middle-bottom of the view).</p>
+<div id="w"><img id="i" src="/snapshot"></div>
+<p id="s">Clicks: 0 / 4</p><button onclick="location.reload()">Start over</button>
+<script>
+var pts=[],img=document.getElementById('i'),w=document.getElementById('w');
+img.onclick=function(e){if(pts.length>=4)return;var r=img.getBoundingClientRect();
+var x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;pts.push([x,y]);
+var d=document.createElement('div');d.className='d';d.style.left=(x*100)+'%';d.style.top=(y*100)+'%';w.appendChild(d);
+document.getElementById('s').textContent='Clicks: '+pts.length+' / 4';
+if(pts.length==4){fetch('/calibrate',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({tile:pts})}).then(r=>r.json()).then(j=>{document.getElementById('s').textContent=
+'Saved: '+JSON.stringify(j.tile)+' - check /video_feed_debug: straight tape should look straight.';});}};
+</script></body></html>"""
+
+
+@app.route("/snapshot")
+def snapshot():
+    frame = pi_camera.latest_frame()
+    if frame is None:
+        return "no camera frame yet", 503
+    return Response(_encode(frame), mimetype="image/jpeg")
+
+
+@app.route("/calibrate", methods=["GET", "POST"])
+def calibrate():
+    if request.method == "GET":
+        return CALIBRATE_PAGE
+    data = request.get_json(silent=True) or {}
+    pts = data.get("tile")
+    if not (isinstance(pts, list) and len(pts) == 4 and
+            all(isinstance(p, list) and len(p) == 2 for p in pts)):
+        return jsonify({"error": "send {'tile': [[x,y] x4]} as fractions"}), 400
+    pts = [(round(float(x), 4), round(float(y), 4)) for x, y in pts]
+    lane_detector.set_calibration(pts)
+    try:
+        with open(CALIB_FILE, "w") as f:
+            json.dump({"tile": pts}, f)
+    except OSError as exc:
+        print("could not save calibration:", exc)
+    return jsonify({"tile": pts})
+
+
+# =============================================================================
+# ROBOT CONTROL
+# =============================================================================
 class Robot:
+    """Motor A = PWMA/AIN1/AIN2, motor B = PWMB/BIN1/BIN2.
+
+    Drift fix: the original code always added +5 to motor A when driving
+    forward and +7 to motor B when reversing, which pulls the robot to one
+    side forward and to the other side in reverse. That is now a trim you can
+    tune live with /trim (no restart):
+        trim > 0  -> motor A faster, motor B slower
+        trim < 0  -> motor B faster, motor A slower
+    Drive straight for ~2 m; if it drifts, change the trim by 1-2 and repeat.
+    """
+
     def __init__(self):
         self.PWMA = 0
         self.AIN1 = 2
@@ -705,12 +695,26 @@ class Robot:
         self.pwm = PCA9685(0x40, debug=False)
         self.pwm.setPWMFreq(50)
         self.powered_on = False
+        self.trim = dict(MOTOR_TRIM)
+        self.motion = None          # (command, speed) currently being driven
+
+    @staticmethod
+    def _clamp(v):
+        return int(max(0, min(100, round(v))))
+
+    def _drive(self, speed_a, speed_b, a_forward, b_forward):
+        self.pwm.setDutycycle(self.PWMA, self._clamp(speed_a))
+        self.pwm.setLevel(self.AIN1, 0 if a_forward else 1)
+        self.pwm.setLevel(self.AIN2, 1 if a_forward else 0)
+        self.pwm.setDutycycle(self.PWMB, self._clamp(speed_b))
+        self.pwm.setLevel(self.BIN1, 0 if b_forward else 1)
+        self.pwm.setLevel(self.BIN2, 1 if b_forward else 0)
 
     def stop_motors(self):
+        self.motion = None
         self.pwm.setDutycycle(self.PWMA, 0)
         self.pwm.setLevel(self.AIN1, 0)
         self.pwm.setLevel(self.AIN2, 0)
-
         self.pwm.setDutycycle(self.PWMB, 0)
         self.pwm.setLevel(self.BIN1, 0)
         self.pwm.setLevel(self.BIN2, 0)
@@ -723,42 +727,39 @@ class Robot:
         return self.powered_on
 
     def move_forward(self, speed=45):
-        print(f"Moving Forward at speed {speed}")
-        self.pwm.setDutycycle(self.PWMA, speed + 5)
-        self.pwm.setLevel(self.AIN1, 0)
-        self.pwm.setLevel(self.AIN2, 1)
-        self.pwm.setDutycycle(self.PWMB, speed)
-        self.pwm.setLevel(self.BIN1, 0)
-        self.pwm.setLevel(self.BIN2, 1)
+        t = self.trim["forward"] / 2.0
+        print(f"Moving Forward at speed {speed} (trim {self.trim['forward']:+})")
+        self._drive(speed + t, speed - t, True, True)
+        self.motion = ("up", speed)
 
     def move_backward(self, speed=45):
-        print(f"Moving Backward at speed {speed}")
-        self.pwm.setDutycycle(self.PWMA, speed)
-        self.pwm.setLevel(self.AIN1, 1)
-        self.pwm.setLevel(self.AIN2, 0)
-        self.pwm.setDutycycle(self.PWMB, speed + 7)
-        self.pwm.setLevel(self.BIN1, 1)
-        self.pwm.setLevel(self.BIN2, 0)
+        t = self.trim["backward"] / 2.0
+        print(f"Moving Backward at speed {speed} (trim {self.trim['backward']:+})")
+        self._drive(speed + t, speed - t, False, False)
+        self.motion = ("down", speed)
 
     def turn(self, direction, speed=45):
         if direction == "right":
             print(f"Turning Right at speed {speed}")
-            self.pwm.setDutycycle(self.PWMA, speed)
-            self.pwm.setLevel(self.AIN1, 0)
-            self.pwm.setLevel(self.AIN2, 1)
-            self.pwm.setDutycycle(self.PWMB, speed)
-            self.pwm.setLevel(self.BIN1, 1)
-            self.pwm.setLevel(self.BIN2, 0)
+            self._drive(speed, speed, True, False)
         elif direction == "left":
             print(f"Turning Left at speed {speed}")
-            self.pwm.setDutycycle(self.PWMA, speed)
-            self.pwm.setLevel(self.AIN1, 1)
-            self.pwm.setLevel(self.AIN2, 0)
-            self.pwm.setDutycycle(self.PWMB, speed)
-            self.pwm.setLevel(self.BIN1, 0)
-            self.pwm.setLevel(self.BIN2, 1)
+            self._drive(speed, speed, False, True)
         else:
             raise ValueError("Direction must be 'left' or 'right'")
+        self.motion = (direction, speed)
+
+    def set_trim(self, forward=None, backward=None):
+        if forward is not None:
+            self.trim["forward"] = float(max(-30, min(30, forward)))
+        if backward is not None:
+            self.trim["backward"] = float(max(-30, min(30, backward)))
+        # apply immediately if we are driving straight right now
+        if self.motion and self.motion[0] == "up":
+            self.move_forward(self.motion[1])
+        elif self.motion and self.motion[0] == "down":
+            self.move_backward(self.motion[1])
+        return dict(self.trim)
 
     def execute(self, command, payload=None):
         payload = payload or {}
@@ -812,6 +813,21 @@ def handle_action(command):
         response, status_code = result
         return jsonify(response), status_code
     return jsonify(result)
+
+
+@app.route("/trim", methods=["GET", "POST"])
+def trim():
+    """GET -> current trim.  POST {"forward": -4, "backward": 3} -> set it.
+
+    Also works from a browser address bar: /trim?forward=-4&backward=3
+    """
+    data = request.get_json(silent=True) or {}
+    fwd = data.get("forward", request.args.get("forward"))
+    bwd = data.get("backward", request.args.get("backward"))
+    if fwd is not None or bwd is not None:
+        robot.set_trim(None if fwd is None else float(fwd),
+                       None if bwd is None else float(bwd))
+    return jsonify(robot.trim)
 
 
 if __name__ == "__main__":
