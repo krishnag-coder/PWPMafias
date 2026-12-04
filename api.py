@@ -148,51 +148,43 @@ def create_account():
 
     # Redirects the user to the login page after successful registration
     return redirect("/login.html")
-# Handles requests to move the Raspberry Pi-controlled device forward
 @app.route("/up", methods=["POST"])
 def up():
     print("Action triggered: up")
-    # Creates the movement settings:
-    # speed = 45
-    # duration = 2.0 seconds
     movement_data = {"speed": SPEED, "duration": 2.0}
-    # Forwards the movement command and its settings to the Pi
     pi_status = forward_to_pi("up", data_payload=movement_data)
-    return render_template("main_page.html")
-# Handles requests to move the device backward
+    return jsonify({"method": "up", "pi_response": pi_status})
+
+
 @app.route("/down", methods=["POST"])
 def down():
     print("Action triggered: down")
-    # Sets the speed and movement duration
     movement_data = {"speed": SPEED, "duration": 2.0}
-    # Sends the backward command to the Raspberry Pi
     pi_status = forward_to_pi("down", data_payload=movement_data)
-    return render_template("main_page.html")
-# Handles requests to move the device right
+    return jsonify({"method": "down", "pi_response": pi_status})
+
+
 @app.route("/right", methods=["POST"])
 def right():
     print("Action triggered: right")
-    # Rightward movement lasts 1.5 seconds at the configured speed
     movement_data = {"speed": SPEED, "duration": 1.5}
-    # Sends the rightward command to the Pi
     pi_status = forward_to_pi("right", data_payload=movement_data)
-    return render_template("main_page.html")
-# Handles requests to move the device left
+    return jsonify({"method": "right", "pi_response": pi_status})
+
+
 @app.route("/left", methods=["POST"])
 def left():
     print("Action triggered: left")
-    # Sets the speed and duration for leftward movement
     movement_data = {"speed": SPEED, "duration": 1.5}
-    # Sends the leftward command to the Raspberry Pi
     pi_status = forward_to_pi("left", data_payload=movement_data)
-    return render_template("main_page.html")
-# Handles requests to pause or stop movement
+    return jsonify({"method": "left", "pi_response": pi_status})
+
+
 @app.route("/pause", methods=["POST"])
 def stop():
     print("Action triggered: pause")
-    # Sends the pause command with an empty JSON object
     pi_status = forward_to_pi("pause", data_payload={})
-    return render_template("main_page.html")
+    return jsonify({"method": "pause", "pi_response": pi_status})
 # Handles requests to toggle the device's power or play state
 @app.route("/play", methods=["POST"])
 def play():
