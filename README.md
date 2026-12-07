@@ -1,5 +1,21 @@
 # PWPMafias
 
+Option 1: Download from GitHub on the Pi (easiest, since you're uploading there anyway)
+
+Open a terminal on the Pi and run:
+
+git clone https://github.com/YOUR-USERNAME/PWPMafias.git
+cd PWPMafias
+python main.py robot
+
+When you change something later and upload it to GitHub, update the Pi with:
+
+cd PWPMafias
+git pull
+
+If the repo is private, GitHub will ask you to sign in. Your normal password won't work there; you need a personal access token instead. Making the repo public avoids that.
+
+
 Everything starts from `main.py`. All files stay together in this one folder.
 
 | Command | Where | What it does |
