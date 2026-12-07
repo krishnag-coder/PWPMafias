@@ -1,0 +1,29 @@
+/* Makes the HTML document fill the browser window */
+html {
+    width: 100%;
+    height: 100%;
+}
+
+/* Centers the login or signup title */
+#loginTitle {
+    text-align: center;
+}
+
+/* Arranges the form elements vertically and centers them */
+#loginForm {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+}
+
+/* Adds spacing around the submit button */
+#submit {
+    margin: 20px;
+}
+
+/* Centers the signup or login link horizontally */
+#signupLink {
+    display: flex;
+    justify-content: center;
+}
