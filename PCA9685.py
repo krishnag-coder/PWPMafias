@@ -49,7 +49,7 @@ class PCA9685:
     def write(self, reg, value):
         self.bus.write_byte_data(self.address, reg, value & 0xFF)
         if self.debug:
-           print(f"I2C write 0x{reg:02X} = 0x{value & 0xFF:02X}")
+            print(f"I2C write 0x{reg:02X} = 0x{value & 0xFF:02X}")
 
     # Reads one byte from a register in the chip
     def read(self, reg):
@@ -74,7 +74,7 @@ class PCA9685:
         self.write(base, on & 0xFF)
         self.write(base + 1, on >> 8)
         self.write(base + 2, off & 0xFF)
-             self.write(base + 3, off >> 8)
+        self.write(base + 3, off >> 8)
 
     # Sets a channel fully on (value 1) or fully off (value 0)
     def setLevel(self, channel, value):
@@ -99,8 +99,8 @@ class PCA9685:
             self.setLevel(channel, 1)
         else:
             self.setPWM(channel, 0, int(pulse * 4095 / 100))
-              # Turns all 16 channels fully off
+
+    # Turns all 16 channels fully off
     def all_off(self):
         for channel in range(16):
             self.setLevel(channel, 0)
-
