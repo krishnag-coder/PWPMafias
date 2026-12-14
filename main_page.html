@@ -25,6 +25,8 @@
         </div>
         <!-- Switches between click-to-move and hold-to-move -->
         <button type="button" id="modeBtn" style="margin-top: 10px; padding: 6px 12px; cursor: pointer;"></button>
+        <!-- Saves the robot's black-and-white lane picture into the bw_photos folder on this computer -->
+        <button type="button" id="bwPhotoBtn" style="margin-top: 10px; padding: 6px 12px; cursor: pointer;" onclick="saveBwPhoto()">Save B/W photo</button>
     </div>
 
     <!-- Bottom-left: RAW video stream -->
@@ -98,6 +100,17 @@
     function stopRobot() {
         activeMoveCmd = null;
         sendCmd("pause");
+    }
+
+    async function saveBwPhoto() {
+        try {
+            const res = await fetch("/save_bw_photo", { method: "POST" });
+            const data = await res.json();
+            if (data.log_line) logMessage(data.log_line);
+        } catch (err) {
+            logMessage(`ERROR (save B/W photo): ${err.message}`);
+        }
+        document.getElementById("bwPhotoBtn").blur();
     }
 
     function togglePower() {
