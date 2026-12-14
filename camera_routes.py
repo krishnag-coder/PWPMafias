@@ -1,9 +1,13 @@
+
 # Web addresses for the video feeds, lane status and snapshots
 
-from flask import Blueprint, jsonify, Response
+import cv2
+
+from flask import Blueprint, jsonify, Response, request
 
 from video_stream import _encode
 from camera import pi_camera
+from lane_detector import lane_detector
 
 camera_bp = Blueprint("camera", __name__)
 
@@ -37,3 +41,15 @@ def snapshot():
     if frame is None:
         return "no camera frame yet", 503
     return Response(_encode(frame), mimetype="image/jpeg")
+
+# Flask route providing the black-and-white picture the lane detection sees
+# /bw_snapshot gives it with the lines drawn on it, /bw_snapshot?plain=1 gives it without lines
+@camera_bp.route("/bw_snapshot")
+def bw_snapshot():
+    picture = lane_detector.last_bw if request.args.get("plain") else lane_detector.last_bw_lines
+    if picture is None:
+        return "no black-and-white picture yet", 503
+    ok, png = cv2.imencode(".png", picture)
+    if not ok:
+        return "could not make the picture", 500
+    return Response(png.tobytes(), mimetype="image/png")
